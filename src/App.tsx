@@ -2,229 +2,192 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
-  Activity, AlertTriangle, ArrowDownToLine, CheckCircle2, Cpu, Download,
-  ExternalLink, FolderOpen, HardDrive, History, Info, Languages, Monitor,
-  Package, Palette, Play, Power, RefreshCw, RotateCcw, Search, Server,
-  ShieldAlert, ShieldCheck, Sliders, Trash2, X
+  Activity, ArrowDown, ArrowUp, Box, Cpu, Download, ExternalLink, FolderOpen,
+  HardDrive, History, Languages, Link2, Monitor, Package, Palette, Pin, Power,
+  RefreshCw, RotateCcw, Search, Server, ShieldAlert, ShieldCheck, Sliders,
+  Sparkles, Trash2, X
 } from 'lucide-react';
 import {
-  analyzeStartupEntry, BLOAT_CATALOG, CLEANER_TARGETS, evaluateForHardware,
-  SERVICES_CATALOG, TWEAKS_CATALOG, type BloatAppDef, type HardwareProfile,
-  type ServiceExpertDef, type TweakDef
+  analyzeStartupItem, BLOATWARE_CATALOG, CLEANER_TARGETS, CURATED_SERVICES,
+  evaluateHardwareVerdict, FRESH_ESSENTIALS, TWEAKS_CATALOG,
+  type BloatDef, type HardwareProfile, type ServiceDef, type TweakDef
 } from './data/catalogs';
 import {
-  api, fmtBytes, type CleanTargetInfo, type DownloadDone, type DriverItem,
-  type InstalledApp, type InstalledAppx, type LeftoverItem, type LiveHudStats,
-  type OutdatedAppItem, type SnapshotEntry, type StartupEntry, type WinServiceItem
+  api, fmtBytes, type CleanTargetInfo, type DownloadDone, type DownloadProgress,
+  type DriverItem, type InstalledApp, type InstalledAppx, type LeftoverItem,
+  type LiveHudStats, type OutdatedAppItem, type SnapshotEntry, type StartupEntry,
+  type WinServiceItem
 } from './lib/api';
 
-type TabId = 'dashboard' | 'tweaks' | 'apps' | 'services' | 'startup' | 'updates' | 'cleaner' | 'snapshots';
-type AppSubTab = 'third_party' | 'microsoft' | 'bloat';
-
-interface CustomTheme { bg: string; panel: string; accent: string; accent2: string; text: string; }
-interface SavedSource { id: string; name: string; pageUrl: string; directUrl: string; }
-interface DlProgressEv { id: string; downloaded: number; total: number; speed_mbps: number; status: string; }
-
-const THEME_PRESETS: Record<string, { label: string; t: CustomTheme }> = {
-  simpleDark: { label: 'ساده تیره (پیش‌فرض)', t: { bg: '#0f1219', panel: '#161b26', accent: '#3b82f6', accent2: '#10b981', text: '#eceff4' } },
-  aimpGold: { label: 'طلایی (همگام با پلیر)', t: { bg: '#111319', panel: '#181b24', accent: '#eab308', accent2: '#10b981', text: '#eceff4' } },
-  simpleLight: { label: 'ساده روشن', t: { bg: '#f3f4f6', panel: '#ffffff', accent: '#2563eb', accent2: '#059669', text: '#111827' } },
-  emerald: { label: 'سبز مدرن', t: { bg: '#09110e', panel: '#111f1a', accent: '#10b981', accent2: '#38bdf8', text: '#ecfdf5' } },
-  crimson: { label: 'قرمز تیره', t: { bg: '#120a0d', panel: '#1e1116', accent: '#e11d48', accent2: '#f59e0b', text: '#fff1f2' } },
-  cosmos: { label: 'بنفش کیهانی', t: { bg: '#0b0c18', panel: '#15172a', accent: '#8b5cf6', accent2: '#f59e0b', text: '#f5f3ff' } }
-};
-
-function mixHex(h1: string, h2: string, w = 0.5): string {
-  try {
-    const parse = (h: string) => {
-      const c = h.replace('#', '');
-      const n = parseInt(c.length === 3 ? c.split('').map(x => x + x).join('') : c, 16);
-      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-    };
-    const [r1, g1, b1] = parse(h1);
-    const [r2, g2, b2] = parse(h2);
-    return '#' + [Math.round(r1 * (1 - w) + r2 * w), Math.round(g1 * (1 - w) + g2 * w), Math.round(b1 * (1 - w) + b2 * w)]
-      .map(v => v.toString(16).padStart(2, '0')).join('');
-  } catch { return '#2b3347'; }
-}
-
-function applyTheme(t: CustomTheme) {
-  const r = document.documentElement.style;
-  r.setProperty('--bg', t.bg);
-  r.setProperty('--panel', t.panel);
-  r.setProperty('--card', mixHex(t.panel, t.text, 0.06));
-  r.setProperty('--border', mixHex(t.panel, t.text, 0.16));
-  r.setProperty('--accent', t.accent);
-  r.setProperty('--accent2', t.accent2);
-  r.setProperty('--text', t.text);
-  r.setProperty('--muted', mixHex(t.text, t.bg, 0.42));
-}
+type TabId = 'dashboard' | 'tweaks' | 'apps' | 'startup' | 'updates' | 'essentials' | 'cleaner';
 
 // ============================================================================
-// INDEPENDENT FLOATING DESKTOP HUD WINDOW (index.html#hud)
-// Floats freely anywhere on Windows desktop, zero PowerShell overhead!
+// COMPACT FLOATING DESKTOP HUD (No X button, Optional Pin, Right-Click = Hide)
 // ============================================================================
-function FloatingDesktopHud() {
-  const [live, setLive] = useState<LiveHudStats | null>(null);
+function FloatingHudWindow() {
+  const [stats, setStats] = useState<LiveHudStats | null>(null);
+  const [pinned, setPinned] = useState<boolean>(() => {
+    try { return localStorage.getItem('horizon_hud_pin') === '1'; } catch { return false; }
+  });
 
   useEffect(() => {
-    const poll = () => { api.getLiveStats().then(setLive).catch(() => {}); };
+    api.setHudPin(pinned).catch(() => {});
+    const poll = () => { api.getLiveStats().then(setStats).catch(() => {}); };
     poll();
-    const id = setInterval(poll, 1500);
+    const id = setInterval(poll, 1600);
     return () => clearInterval(id);
   }, []);
 
+  const togglePin = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const next = !pinned;
+    setPinned(next);
+    try { localStorage.setItem('horizon_hud_pin', next ? '1' : '0'); } catch {}
+    api.setHudPin(next).catch(() => {});
+  };
+
   return (
-    <div className="hud-shell">
-      <div
-        className="hud-pill"
-        title="Drag anywhere on your screen"
-        onMouseDown={(e) => {
-          if ((e.target as HTMLElement).closest('button')) return;
-          getCurrentWindow().startDragging().catch(() => {});
-        }}
-      >
-        <div className="hud-stat">
+    <div
+      className="hud-shell"
+      title="Drag to move • Right-click to hide HUD"
+      onMouseDown={(e) => {
+        if ((e.target as HTMLElement).closest('button')) return;
+        getCurrentWindow().startDragging().catch(() => {});
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        api.toggleFloatingHud(false).catch(() => {});
+      }}
+    >
+      <div className="hud-metrics">
+        <div className="hud-cell">
           <span className="hud-lbl">CPU</span>
-          <span className="hud-val" style={{ color: '#38bdf8' }}>
-            {live ? `${live.cpu_usage.toFixed(0)}%` : '--'}
-          </span>
+          <span className="hud-val" style={{ color: '#60a5fa' }}>{stats ? `${stats.cpu_usage.toFixed(0)}%` : '--'}</span>
         </div>
-        <div className="hud-stat">
+        <div className="hud-cell">
           <span className="hud-lbl">GPU</span>
-          <span className="hud-val" style={{ color: '#c4b5fd' }}>
-            {live && live.gpu_usage !== null ? `${live.gpu_usage.toFixed(0)}%` : 'N/A'}
-            {live && live.gpu_temp !== null ? ` ${live.gpu_temp.toFixed(0)}°` : ''}
+          <span className="hud-val" style={{ color: '#c084fc' }}>
+            {stats && stats.gpu_usage !== null ? `${stats.gpu_usage.toFixed(0)}%` : 'N/A'}
           </span>
         </div>
-        <div className="hud-stat">
+        <div className="hud-cell">
           <span className="hud-lbl">RAM</span>
-          <span className="hud-val" style={{ color: '#34d399' }}>
-            {live ? `${live.ram_percent.toFixed(0)}%` : '--'}
-          </span>
+          <span className="hud-val" style={{ color: '#34d399' }}>{stats ? `${stats.ram_percent.toFixed(0)}%` : '--'}</span>
         </div>
-        <button
-          className="hud-close"
-          title="Hide Floating HUD"
-          onClick={() => api.toggleFloatingHud(false).catch(() => getCurrentWindow().hide().catch(() => {}))}
-        >
-          <X size={13} />
-        </button>
       </div>
+      <button
+        className={`hud-pin ${pinned ? 'pinned' : ''}`}
+        onClick={togglePin}
+        title={pinned ? 'Pinned on top (click to unpin)' : 'Unpinned (click to keep above Chrome/apps)'}
+      >
+        <Pin size={13} />
+      </button>
     </div>
   );
 }
 
-// ============================================================================
-// MAIN HORIZON OPTIMIZER v3.0 APPLICATION
-// ============================================================================
 export default function App() {
   if (typeof window !== 'undefined' && window.location.hash === '#hud') {
-    return <FloatingDesktopHud />;
+    return <FloatingHudWindow />;
   }
 
-  // Persistent Language & Theme
   const [lang, setLang] = useState<'fa' | 'en'>(() => {
     try { return localStorage.getItem('horizon_v3_lang') === 'en' ? 'en' : 'fa'; } catch { return 'fa'; }
   });
-  const [theme, setTheme] = useState<CustomTheme>(() => {
-    try {
-      const s = localStorage.getItem('suite_custom_theme_v1');
-      if (s) return { ...THEME_PRESETS.simpleDark.t, ...JSON.parse(s) };
-    } catch {}
-    return THEME_PRESETS.simpleDark.t;
-  });
-  const [themeOpen, setThemeOpen] = useState(false);
-  const [themeJsonIn, setThemeJsonIn] = useState('');
-
   const [tab, setTab] = useState<TabId>('dashboard');
-  const [search, setSearch] = useState('');
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  // Hardware Profile (fetched ONCE -> zero lag!) & Live Lightweight Stats
+  // Hardware & HUD
   const [hw, setHw] = useState<HardwareProfile | null>(null);
   const [live, setLive] = useState<LiveHudStats | null>(null);
-  const [hudVisible, setHudVisible] = useState<boolean>(false);
+  const [hudVisible, setHudVisible] = useState(false);
+  const [hudPinned, setHudPinned] = useState<boolean>(() => {
+    try { return localStorage.getItem('horizon_hud_pin') === '1'; } catch { return false; }
+  });
 
-  // Tweaks + Hover Expert Inspector
+  // Tweaks & Services Expert Inspector
+  const [tweakSub, setTweakSub] = useState<'tweaks' | 'services'>('tweaks');
   const [tweakCat, setTweakCat] = useState<'all' | 'privacy' | 'performance' | 'ui' | 'updates'>('all');
   const [tweakStatus, setTweakStatus] = useState<Record<string, boolean>>({});
-  const [hoverTweak, setHoverTweak] = useState<TweakDef>(TWEAKS_CATALOG[0]);
+  const [hoveredTweak, setHoveredTweak] = useState<TweakDef>(TWEAKS_CATALOG[0]);
+  const [services, setServices] = useState<WinServiceItem[]>([]);
+  const [hoveredService, setHoveredService] = useState<ServiceDef>(CURATED_SERVICES[0]);
 
-  // Unified App Manager (Third-Party + Microsoft + Windows Store Bloatware)
-  const [appSubTab, setAppSubTab] = useState<AppSubTab>('third_party');
+  // Unified Apps + Debloater + Sort + 3-Stage Icons + Batch Progress + Deep Leftovers
+  const [appsSub, setAppsSub] = useState<'programs' | 'bloat'>('programs');
+  const [appCatFilter, setAppCatFilter] = useState<'all' | 'third_party' | 'microsoft'>('all');
+  const [sortBy, setSortBy] = useState<'name' | 'date' | 'size'>('name');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [installedApps, setInstalledApps] = useState<InstalledApp[]>([]);
   const [appIcons, setAppIcons] = useState<Record<string, string>>({});
   const [selectedAppIds, setSelectedAppIds] = useState<Record<string, boolean>>({});
   const [uninstallProgress, setUninstallProgress] = useState<{ cur: number; total: number; name: string } | null>(null);
-  const [postUninstallPrompt, setPostUninstallPrompt] = useState<InstalledApp | null>(null);
-  const [leftoverModal, setLeftoverModal] = useState<{ app: InstalledApp; items: LeftoverItem[]; sel: Record<string, boolean> } | null>(null);
-
-  // Bloatware (inside Unified App Manager)
+  const [leftoverModal, setLeftoverModal] = useState<{
+    appName: string;
+    items: LeftoverItem[];
+    selected: Record<string, boolean>;
+  } | null>(null);
   const [installedAppx, setInstalledAppx] = useState<InstalledAppx[]>([]);
-  const [selectedBloatIds, setSelectedBloatIds] = useState<Record<string, boolean>>({});
-  const [hoverBloat, setHoverBloat] = useState<BloatAppDef>(BLOAT_CATALOG[0]);
+  const [hoveredBloat, setHoveredBloat] = useState<BloatDef>(BLOATWARE_CATALOG[0]);
 
-  // Services + Hover Expert Inspector
-  const [services, setServices] = useState<WinServiceItem[]>([]);
-  const [svcFilter, setSvcFilter] = useState<'curated' | 'all'>('curated');
-  const [hoverSvc, setHoverSvc] = useState<ServiceExpertDef>(SERVICES_CATALOG[0]);
-
-  // Startup + Hover Expert Inspector
+  // Startup Manager (All Enabled & Disabled + Task Scheduler)
   const [startupItems, setStartupItems] = useState<StartupEntry[]>([]);
-  const [hoverStartup, setHoverStartup] = useState<StartupEntry | null>(null);
+  const [startupFilter, setStartupFilter] = useState<'all' | 'enabled' | 'disabled' | 'tasks'>('all');
+  const [hoveredStartup, setHoveredStartup] = useState<StartupEntry | null>(null);
 
-  // Updates & Direct Download Manager
+  // Updates, Drivers, Saved Source URLs & Built-in Download Manager
+  const [updSub, setUpdSub] = useState<'software' | 'drivers' | 'downloader'>('software');
   const [outdatedApps, setOutdatedApps] = useState<OutdatedAppItem[]>([]);
   const [drivers, setDrivers] = useState<DriverItem[]>([]);
+  const [savedSources, setSavedSources] = useState<Record<string, string>>(() => {
+    try { return JSON.parse(localStorage.getItem('horizon_saved_sources_v1') || '{}'); } catch { return {}; }
+  });
+  const [sourceModal, setSourceModal] = useState<{ key: string; title: string; url: string } | null>(null);
   const [dlUrl, setDlUrl] = useState('');
   const [dlAutoExtract, setDlAutoExtract] = useState(true);
-  const [dlProgress, setDlProgress] = useState<DlProgressEv | null>(null);
-  const [dlResult, setDlResult] = useState<DownloadDone | null>(null);
-  const [savedSources, setSavedSources] = useState<SavedSource[]>(() => {
-    try { return JSON.parse(localStorage.getItem('horizon_v3_sources') || '[]'); } catch { return []; }
-  });
-  const [newSrcName, setNewSrcName] = useState('');
-  const [newSrcPage, setNewSrcPage] = useState('');
+  const [dlProg, setDlProg] = useState<DownloadProgress | null>(null);
+  const [dlHistory, setDlHistory] = useState<DownloadDone[]>([]);
 
   // Cleaner & Snapshots
   const [cleanStats, setCleanStats] = useState<Record<string, CleanTargetInfo>>({});
-  const [cleanSel, setCleanSel] = useState<Record<string, boolean>>({
-    user_temp: true, win_temp: true, win_update: true, shader_cache: true, crash_dumps: true, browser_cache: true
-  });
+  const [cleanSel, setCleanSel] = useState<Record<string, boolean>>({ user_temp: true, win_temp: true, win_update_cache: true, crash_dumps: true, browser_cache: true });
   const [snapshots, setSnapshots] = useState<SnapshotEntry[]>([]);
+  const [search, setSearch] = useState('');
+
+  // Custom Theme Modal
+  const [themeOpen, setThemeOpen] = useState(false);
+  const [accentColor, setAccentColor] = useState('#3b82f6');
 
   const fa = lang === 'fa';
   const dir = fa ? 'rtl' : 'ltr';
-  const notify = (m: string) => {
-    setToast(m);
-    setTimeout(() => setToast((c) => (c === m ? null : c)), 3200);
-  };
+  const notify = (m: string) => { setToast(m); setTimeout(() => setToast((c) => (c === m ? null : c)), 3500); };
 
   useEffect(() => { try { localStorage.setItem('horizon_v3_lang', lang); } catch {} }, [lang]);
-  useEffect(() => { applyTheme(theme); try { localStorage.setItem('suite_custom_theme_v1', JSON.stringify(theme)); } catch {} }, [theme]);
-  useEffect(() => { try { localStorage.setItem('horizon_v3_sources', JSON.stringify(savedSources)); } catch {} }, [savedSources]);
+  useEffect(() => { try { localStorage.setItem('horizon_saved_sources_v1', JSON.stringify(savedSources)); } catch {} }, [savedSources]);
+  useEffect(() => { document.documentElement.style.setProperty('--accent', accentColor); }, [accentColor]);
 
-  // Initial Hardware Profile (Once!) + Ultra-Light Live Polling (Dashboard only) + Download Event Listener
+  // One-time Hardware Profile + Lightweight Live Polling + Download Progress Event
   useEffect(() => {
     api.getHardwareProfile().then(setHw).catch(() => {});
-    let unlisten: (() => void) | null = null;
-    listen<DlProgressEv>('download-progress', (ev) => {
-      setDlProgress(ev.payload);
-    }).then((fn) => { unlisten = fn; }).catch(() => {});
-    return () => { unlisten?.(); };
-  }, []);
-
-  useEffect(() => {
-    if (tab !== 'dashboard') return;
     const poll = () => { api.getLiveStats().then(setLive).catch(() => {}); };
     poll();
-    const id = setInterval(poll, 2000);
-    return () => clearInterval(id);
+    const id = setInterval(poll, 2200);
+    let unlisten: (() => void) | null = null;
+    listen<DownloadProgress>('dl-progress', (ev) => setDlProg(ev.payload)).then((fn) => { unlisten = fn; });
+    return () => { clearInterval(id); unlisten?.(); };
+  }, []);
+
+  // Lazy Load Per Tab
+  useEffect(() => {
+    setSearch('');
+    if (tab === 'tweaks') { refreshTweaks(); refreshServices(); }
+    else if (tab === 'apps') { refreshApps(); refreshAppx(); }
+    else if (tab === 'startup') refreshStartup();
+    else if (tab === 'updates') { if (!drivers.length) refreshDrivers(); }
+    else if (tab === 'cleaner') { refreshCleaner(); refreshSnapshots(); }
   }, [tab]);
 
-  // Lazy Tab Loaders (keeps startup instantaneous!)
   const refreshTweaks = async () => {
     try {
       const res = await api.checkTweaks(TWEAKS_CATALOG.map((t) => ({ id: t.id, actions: t.actions })));
@@ -232,200 +195,156 @@ export default function App() {
     } catch {}
   };
 
+  const refreshServices = async () => {
+    try { setServices(await api.listServices()); } catch {}
+  };
+
   const refreshApps = async () => {
     setBusy(true);
     try {
       const list = await api.listInstalledApps();
       setInstalledApps(list);
-      // Lazily extract real app icons in the background (non-blocking)
-      const map: Record<string, string> = {};
-      list.slice(0, 120).forEach((a) => {
-        if (a.display_icon) map[a.id] = a.display_icon;
-      });
-      api.extractAppIcons(map).then(setAppIcons).catch(() => {});
-    } catch (e: any) { notify(String(e)); }
-    finally { setBusy(false); }
+      // Extract 3-stage icons asynchronously in batches of 45 so UI stays instant
+      const cands = list.slice(0, 180).map((a) => ({
+        id: a.id, display_name: a.display_name, display_icon: a.display_icon,
+        install_location: a.install_location, uninstall_string: a.uninstall_string
+      }));
+      for (let i = 0; i < cands.length; i += 45) {
+        api.extractAppIcons(cands.slice(i, i + 45))
+          .then((map) => setAppIcons((prev) => ({ ...prev, ...map })))
+          .catch(() => {});
+      }
+    } catch {} finally { setBusy(false); }
   };
 
-  const refreshAppx = async () => {
-    setBusy(true);
-    try { setInstalledAppx(await api.listAppx()); }
-    catch {}
-    finally { setBusy(false); }
-  };
-
-  const refreshServices = async () => {
-    setBusy(true);
-    try { setServices(await api.listServices()); }
-    catch {}
-    finally { setBusy(false); }
-  };
-
+  const refreshAppx = async () => { try { setInstalledAppx(await api.listAppx()); } catch {} };
   const refreshStartup = async () => {
     setBusy(true);
     try {
       const list = await api.listStartup();
       setStartupItems(list);
-      if (list.length && !hoverStartup) setHoverStartup(list[0]);
-    } catch {}
-    finally { setBusy(false); }
+      if (list.length && !hoveredStartup) setHoveredStartup(list[0]);
+    } catch {} finally { setBusy(false); }
   };
-
+  const refreshOutdated = async () => {
+    setBusy(true);
+    try {
+      const list = await api.checkWingetUpdates();
+      setOutdatedApps(list);
+      notify(fa ? `${list.length} برنامه قابل آپدیت پیدا شد.` : `Found ${list.length} outdated app(s).`);
+    } catch (e: any) { notify(String(e)); } finally { setBusy(false); }
+  };
+  const refreshDrivers = async () => {
+    setBusy(true);
+    try { setDrivers(await api.listKeyDrivers()); } catch (e: any) { notify(String(e)); } finally { setBusy(false); }
+  };
   const refreshCleaner = async () => {
     setBusy(true);
     try {
-      const res = await api.scanCleaner(CLEANER_TARGETS.map((c) => c.id));
+      const list = await api.scanCleaner(CLEANER_TARGETS.map((c) => c.id));
       const m: Record<string, CleanTargetInfo> = {};
-      res.forEach((r) => (m[r.id] = r));
+      list.forEach((x) => (m[x.id] = x));
       setCleanStats(m);
-    } catch {}
-    finally { setBusy(false); }
+    } catch {} finally { setBusy(false); }
+  };
+  const refreshSnapshots = async () => { try { setSnapshots(await api.listSnapshots()); } catch {} };
+
+  // Start Direct Download (from saved source or manual URL)
+  const startDirectDownload = async (urlToFetch: string) => {
+    if (!urlToFetch.trim()) return;
+    setTab('updates');
+    setUpdSub('downloader');
+    setDlUrl(urlToFetch);
+    setBusy(true);
+    try {
+      const done = await api.downloadDirect('dl_' + Date.now(), urlToFetch.trim(), dlAutoExtract);
+      setDlHistory((prev) => [done, ...prev]);
+      notify(fa ? 'دانلود و پردازش فایل با موفقیت انجام شد!' : 'Download completed!');
+    } catch (e: any) { notify(String(e)); } finally { setBusy(false); }
   };
 
-  const refreshSnapshots = async () => {
-    try { setSnapshots(await api.listSnapshots()); } catch {}
-  };
-
-  useEffect(() => {
-    setSearch('');
-    if (tab === 'tweaks') refreshTweaks();
-    else if (tab === 'apps') { refreshApps(); refreshAppx(); }
-    else if (tab === 'services') refreshServices();
-    else if (tab === 'startup') refreshStartup();
-    else if (tab === 'cleaner') refreshCleaner();
-    else if (tab === 'snapshots') refreshSnapshots();
-  }, [tab]);
-
-  // Uninstall Single or Batch Apps with LIVE Progress Bar, List Removal & Leftover Scan Prompt!
-  const runUninstallQueue = async (targets: InstalledApp[]) => {
+  // Uninstall Single or Batch Apps with Progress Bar + Auto Remove + Leftover Prompt
+  const runBatchUninstall = async (targets: InstalledApp[]) => {
     if (!targets.length) return;
     setBusy(true);
-    let lastApp: InstalledApp | null = null;
     try {
       for (let i = 0; i < targets.length; i++) {
         const app = targets[i];
-        lastApp = app;
         setUninstallProgress({ cur: i + 1, total: targets.length, name: app.display_name });
         const cmd = app.uninstall_string || app.quiet_uninstall_string;
-        const msg = await api.runOfficialUninstaller(cmd);
-        notify(`${app.display_name}: ${msg}`);
+        await api.runOfficialUninstaller(cmd);
+        setInstalledApps((prev) => prev.filter((x) => x.id !== app.id));
+        setSelectedAppIds((prev) => { const n = { ...prev }; delete n[app.id]; return n; });
       }
-      setSelectedAppIds({});
-      await refreshApps();
-      if (lastApp) setPostUninstallPrompt(lastApp);
-    } catch (e: any) {
-      notify(String(e));
-    } finally {
       setUninstallProgress(null);
-      setBusy(false);
-    }
-  };
-
-  const openLeftoverScan = async (app: InstalledApp) => {
-    setPostUninstallPrompt(null);
-    setBusy(true);
-    try {
-      const items = await api.scanLeftovers(app.display_name, app.publisher, app.install_location);
-      const sel: Record<string, boolean> = {};
-      items.forEach((it) => (sel[it.path] = it.confidence === 'high'));
-      setLeftoverModal({ app, items, sel });
+      if (targets.length === 1) {
+        const app = targets[0];
+        notify(fa ? 'آنیستالر رسمی تمام شد؛ در حال اسکن عمیق ردپاها (فایل، شورتکات، MuiCache و BAM)...' : 'Official uninstaller finished. Running deep leftover scan...');
+        const items = await api.scanLeftovers(app.display_name, app.publisher, app.install_location);
+        const sel: Record<string, boolean> = {};
+        items.forEach((it) => (sel[it.path] = true));
+        setLeftoverModal({ appName: app.display_name, items, selected: sel });
+      } else {
+        notify(fa ? `حذف ${targets.length} برنامه به پایان رسید.` : `Finished uninstalling ${targets.length} apps.`);
+      }
+      await refreshApps();
     } catch (e: any) { notify(String(e)); }
-    finally { setBusy(false); }
+    finally { setUninstallProgress(null); setBusy(false); }
   };
 
-  const handleToggleHud = async () => {
-    const next = !hudVisible;
-    try {
-      await api.toggleFloatingHud(next);
-      setHudVisible(next);
-      notify(next ? (fa ? 'پنجره شناور دسکتاپ باز شد! می‌توانید هر جای مانیتور بکشیدش.' : 'Floating Desktop HUD enabled! Drag it anywhere.') : (fa ? 'پنجره شناور بسته شد.' : 'Floating HUD hidden.'));
-    } catch (e: any) { notify(String(e)); }
-  };
-
-  const handleStartDirectDownload = async (urlOverride?: string) => {
-    const target = (urlOverride || dlUrl).trim();
-    if (!target) return;
-    setBusy(true);
-    setDlResult(null);
-    setDlProgress({ id: 'dl', downloaded: 0, total: 0, speed_mbps: 0, status: 'downloading' });
-    try {
-      const res = await api.downloadDirect('dl_' + Date.now(), target, dlAutoExtract);
-      setDlResult(res);
-      notify(fa ? 'دانلود کامل شد!' : 'Download completed!');
-    } catch (e: any) {
-      notify(String(e));
-      setDlProgress(null);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  // Filtered Lists
-  const filteredTweaks = useMemo(() => {
+  // Sortable & Filtered Installed Apps
+  const sortedFilteredApps = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return TWEAKS_CATALOG.filter((tw) => {
-      if (tweakCat !== 'all' && tw.category !== tweakCat) return false;
-      if (!q) return true;
-      return tw.title_fa.includes(q) || tw.title_en.toLowerCase().includes(q) || tw.what_fa.includes(q);
-    });
-  }, [search, tweakCat]);
-
-  const filteredWin32Apps = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return installedApps.filter((a) => {
-      if (appSubTab === 'third_party' && a.category !== 'third_party') return false;
-      if (appSubTab === 'microsoft' && a.category !== 'microsoft') return false;
+    const list = installedApps.filter((a) => {
+      if (appCatFilter !== 'all' && a.category !== appCatFilter) return false;
       if (!q) return true;
       return a.display_name.toLowerCase().includes(q) || a.publisher.toLowerCase().includes(q);
     });
-  }, [installedApps, appSubTab, search]);
-
-  const isAppxInstalled = (id: string) => installedAppx.some((p) => p.name.toLowerCase().includes(id.toLowerCase()));
-
-  const curatedSvcMap = useMemo(() => {
-    const m = new Map<string, ServiceExpertDef>();
-    SERVICES_CATALOG.forEach((s) => m.set(s.name.toLowerCase(), s));
-    return m;
-  }, []);
-
-  const filteredServices = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return services.filter((s) => {
-      const info = curatedSvcMap.get(s.name.toLowerCase());
-      if (svcFilter === 'curated' && !info) return false;
-      if (!q) return true;
-      return s.name.toLowerCase().includes(q) || s.display_name.toLowerCase().includes(q) || (info?.title_fa.includes(q) ?? false);
+    const mul = sortDir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      if (sortBy === 'size') return (a.estimated_size_kb - b.estimated_size_kb) * mul;
+      if (sortBy === 'date') return (a.install_date || '').localeCompare(b.install_date || '') * mul;
+      return a.display_name.localeCompare(b.display_name) * mul;
     });
-  }, [services, svcFilter, search, curatedSvcMap]);
+  }, [installedApps, appCatFilter, search, sortBy, sortDir]);
 
-  const selectedWin32Count = useMemo(() => Object.values(selectedAppIds).filter(Boolean).length, [selectedAppIds]);
-  const selectedBloatCount = useMemo(() => Object.values(selectedBloatIds).filter(Boolean).length, [selectedBloatIds]);
-  const totalCleanBytes = useMemo(() => CLEANER_TARGETS.reduce((acc, c) => acc + (cleanSel[c.id] ? (cleanStats[c.id]?.size_bytes || 0) : 0), 0), [cleanSel, cleanStats]);
+  const toggleSort = (col: 'name' | 'date' | 'size') => {
+    if (sortBy === col) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    else { setSortBy(col); setSortDir(col === 'name' ? 'asc' : 'desc'); }
+  };
+
+  const filteredStartup = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return startupItems.filter((s) => {
+      if (startupFilter === 'enabled' && !s.enabled) return false;
+      if (startupFilter === 'disabled' && s.enabled) return false;
+      if (startupFilter === 'tasks' && s.location !== 'Task') return false;
+      if (!q) return true;
+      return s.name.toLowerCase().includes(q) || s.command.toLowerCase().includes(q);
+    });
+  }, [startupItems, startupFilter, search]);
+
+  const selectedBatchApps = useMemo(() => installedApps.filter((a) => selectedAppIds[a.id]), [installedApps, selectedAppIds]);
 
   const navItems: { id: TabId; label: string; icon: React.ReactNode }[] = [
-    { id: 'dashboard', label: fa ? 'داشبورد CPU-Z و HUD' : 'CPU-Z & Floating HUD', icon: <Cpu size={15} /> },
-    { id: 'tweaks', label: fa ? 'توییک‌های ویندوز' : 'Windows Tweaks', icon: <Sliders size={15} /> },
-    { id: 'apps', label: fa ? 'حذف برنامه‌ها و دیبلوت' : 'Apps & Debloater', icon: <Package size={15} /> },
-    { id: 'services', label: fa ? 'سرویس‌های ویندوز' : 'Windows Services', icon: <Server size={15} /> },
-    { id: 'startup', label: fa ? 'استارتاپ هوشمند' : 'Startup Analyzer', icon: <Power size={15} /> },
-    { id: 'updates', label: fa ? 'آپدیت و دانلود منیجر' : 'Updates & Downloader', icon: <ArrowDownToLine size={15} /> },
-    { id: 'cleaner', label: fa ? 'تمیزکاری امن' : 'Safe Cleaner', icon: <HardDrive size={15} /> },
-    { id: 'snapshots', label: fa ? 'بازگشت و اسنپ‌شات' : 'Snapshots & Revert', icon: <History size={15} /> }
+    { id: 'dashboard', label: fa ? 'داشبورد سخت‌افزار (CPU-Z)' : 'Hardware (CPU-Z)', icon: <Cpu size={15} /> },
+    { id: 'tweaks', label: fa ? 'توییک و سرویس‌ها' : 'Tweaks & Services', icon: <Sliders size={15} /> },
+    { id: 'apps', label: fa ? 'برنامه‌ها و دیبلوتر' : 'Apps & Debloater', icon: <Trash2 size={15} /> },
+    { id: 'startup', label: fa ? 'استارتاپ کامل' : 'Startup Manager', icon: <Power size={15} /> },
+    { id: 'updates', label: fa ? 'آپدیت، درایور و دانلودر' : 'Updates & Drivers', icon: <Download size={15} /> },
+    { id: 'essentials', label: fa ? 'پیش‌نیازهای ویندوز تازه' : 'Fresh Windows', icon: <Sparkles size={15} /> },
+    { id: 'cleaner', label: fa ? 'پاک‌سازی و اسنپ‌شات' : 'Cleaner & Revert', icon: <History size={15} /> }
   ];
-
-  const tierLabel = hw?.tier === 'enthusiast'
-    ? (fa ? 'سیستم قدرتمند (High-End)' : 'High-End PC')
-    : hw?.tier === 'mid'
-      ? (fa ? 'سیستم میان‌رده' : 'Mid-Range PC')
-      : (fa ? 'سیستم اقتصادی/سبک' : 'Budget / Entry PC');
 
   return (
     <div className="app-shell" dir={dir}>
-      {/* Sidebar */}
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-name">Horizon Optimizer v3</div>
-          <div className="brand-sub">{fa ? 'هوشمند، سبک و صادقانه' : 'Hardware-Aware & Lightweight'}</div>
+          <div className="brand-dot" />
+          <div>
+            <div style={{ fontWeight: 800, fontSize: 14 }}>Horizon Optimizer</div>
+            <div style={{ fontSize: 10.5, color: 'var(--muted)' }}>v3.1 Pro Suite</div>
+          </div>
         </div>
 
         <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -437,350 +356,356 @@ export default function App() {
         </div>
 
         <div style={{ borderTop: '1px solid var(--border)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <button className={`btn sm ${hudVisible ? 'green' : ''}`} onClick={handleToggleHud}>
-            <Monitor size={13} /> {fa ? (hudVisible ? 'HUD شناور: روشن' : 'باز کردن HUD شناور') : (hudVisible ? 'Floating HUD: ON' : 'Open Floating HUD')}
+          <button className="btn sm" onClick={() => setThemeOpen(true)}>
+            <Palette size={13} /> {fa ? 'رنگ تم' : 'Theme'}
           </button>
-          <div style={{ display: 'flex', gap: 5 }}>
-            <button className="btn sm" style={{ flex: 1 }} onClick={() => setThemeOpen(true)}><Palette size={13} /> {fa ? 'تم' : 'Theme'}</button>
-            <button className="btn sm" style={{ flex: 1 }} onClick={() => setLang(fa ? 'en' : 'fa')}><Languages size={13} /> {fa ? 'EN' : 'FA'}</button>
-          </div>
+          <button className="btn sm" onClick={() => setLang(fa ? 'en' : 'fa')}>
+            <Languages size={13} /> {fa ? 'English (LTR)' : 'فارسی (RTL)'}
+          </button>
         </div>
       </aside>
 
-      {/* Main Column */}
-      <div className="main-col">
+      <main className="main">
         <header className="topbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <strong style={{ fontSize: 15 }}>{navItems.find((n) => n.id === tab)?.label}</strong>
-            {hw && <span className="badge info">{tierLabel}</span>}
             {hw?.is_admin ? (
-              <span className="badge safe"><ShieldCheck size={12} /> {fa ? 'دسترسی ادمین فعال' : 'Admin Active'}</span>
+              <span className="badge safe"><ShieldCheck size={12} /> Admin</span>
             ) : hw ? (
-              <button className="btn sm danger" onClick={() => api.relaunchAdmin()}>
-                <ShieldAlert size={12} /> {fa ? 'اجرا با دسترسی ادمین' : 'Restart as Admin'}
+              <button className="btn amber sm" onClick={() => api.relaunchAdmin()}>
+                <ShieldAlert size={13} /> {fa ? 'اجرا با دسترسی ادمین' : 'Restart as Admin'}
               </button>
             ) : null}
           </div>
-          {busy && <span className="badge caution">{fa ? 'در حال انجام...' : 'Working...'}</span>}
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+            <button
+              className={`btn sm ${hudVisible ? 'green' : ''}`}
+              onClick={async () => {
+                const next = !hudVisible;
+                setHudVisible(next);
+                await api.toggleFloatingHud(next, hudPinned).catch(() => {});
+              }}
+            >
+              <Monitor size={13} /> {fa ? (hudVisible ? 'مخفی کردن HUD' : 'پنجره شناور HUD') : (hudVisible ? 'Hide HUD' : 'Desktop HUD')}
+            </button>
+            {hudVisible && (
+              <button
+                className={`btn sm ${hudPinned ? 'amber' : ''}`}
+                onClick={async () => {
+                  const next = !hudPinned;
+                  setHudPinned(next);
+                  try { localStorage.setItem('horizon_hud_pin', next ? '1' : '0'); } catch {}
+                  await api.setHudPin(next).catch(() => {});
+                }}
+              >
+                <Pin size={12} /> {fa ? (hudPinned ? 'پین روشن' : 'پین خاموش') : (hudPinned ? 'Pinned' : 'Unpinned')}
+              </button>
+            )}
+          </div>
         </header>
 
-        <div className="workspace">
-          {/* ==================== 1. CPU-Z DASHBOARD & FLOATING DESKTOP HUD ==================== */}
+        <div className="content">
+          {/* ==================== 1. CPU-Z DASHBOARD ==================== */}
           {tab === 'dashboard' && (
             <div>
-              {/* Live Ultra-Light Telemetry Bar */}
-              <div className="cpuz-grid">
-                <div className="cpuz-card">
-                  <div style={{ fontSize: 11, color: 'var(--muted)' }}>CPU LOAD</div>
-                  <div style={{ fontSize: 24, fontWeight: 800, color: '#38bdf8', marginTop: 4 }}>
-                    {live ? `${live.cpu_usage.toFixed(1)}%` : '--'}
-                  </div>
-                  <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>{hw?.cpu_name || 'Detecting...'}</div>
-                </div>
-                <div className="cpuz-card">
-                  <div style={{ fontSize: 11, color: 'var(--muted)' }}>GPU LOAD &amp; TEMP</div>
-                  <div style={{ fontSize: 24, fontWeight: 800, color: '#c4b5fd', marginTop: 4 }}>
-                    {live && live.gpu_usage !== null ? `${live.gpu_usage.toFixed(0)}%` : 'Idle / N/A'}
-                    {live && live.gpu_temp !== null ? ` • ${live.gpu_temp.toFixed(0)}°C` : ''}
-                  </div>
-                  <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>{hw?.gpu_name || 'Detecting...'}</div>
-                </div>
-                <div className="cpuz-card">
-                  <div style={{ fontSize: 11, color: 'var(--muted)' }}>MEMORY (RAM)</div>
-                  <div style={{ fontSize: 24, fontWeight: 800, color: '#34d399', marginTop: 4 }}>
-                    {live ? `${live.ram_percent.toFixed(0)}%` : '--'}
-                  </div>
-                  <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>
-                    {live ? `${live.ram_used_gb} / ${live.ram_total_gb} GB` : '--'} ({hw?.ram_speed_mhz || 'N/A'})
-                  </div>
-                </div>
-              </div>
-
-              {/* Independent Floating Desktop HUD Card */}
               <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
                 <div>
-                  <strong style={{ fontSize: 13.5, color: 'var(--accent)' }}>
-                    {fa ? 'پنجره شناور واقعی CPU / GPU در محیط ویندوز' : 'True Independent Floating Desktop HUD'}
+                  <strong style={{ fontSize: 15 }}>
+                    {fa ? 'پروفایل سخت‌افزاری سیستم شما' : 'Detected Hardware Profile'}
+                    {hw && <span className="badge info" style={{ marginInlineStart: 8 }}>{hw.tier.toUpperCase()}</span>}
                   </strong>
                   <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
                     {fa
-                      ? 'برخلاف نسخه قبل، این مانیتور یک پنجره مستقل و بسیار سبک روی دسکتاپ ویندوز است که می‌توانید حتی پس از مینیمایز کردن برنامه، هر گوشه مانیتور که خواستید بکشیدش.'
-                      : 'Runs as a separate always-on-top mini window on your Windows desktop. Drag it anywhere you like.'}
+                      ? 'پیشنهادهای بخش توییک و سرویس‌ها به‌صورت خودکار بر اساس سخت‌افزار واقعی همین سیستم تنظیم می‌شوند.'
+                      : 'Expert recommendations in Tweaks & Services adapt automatically to your exact hardware.'}
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button className={`btn ${hudVisible ? 'green' : 'primary'}`} onClick={handleToggleHud}>
-                    <Monitor size={14} /> {hudVisible ? (fa ? 'بستن پنجره شناور' : 'Hide Floating HUD') : (fa ? 'نمایش پنجره شناور روی دسکتاپ' : 'Launch Floating HUD')}
-                  </button>
-                  <button
-                    className="btn"
-                    disabled={busy}
-                    onClick={async () => {
-                      setBusy(true);
-                      try { notify(await api.createRestorePoint('Horizon Optimizer v3 Safe Point')); }
-                      catch (e: any) { notify(String(e)); }
-                      finally { setBusy(false); }
-                    }}
-                  >
-                    <ShieldCheck size={14} /> {fa ? 'ساخت Restore Point' : 'Create Restore Point'}
-                  </button>
-                </div>
+                <button
+                  className="btn primary sm"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try { notify(await api.createRestorePoint('Horizon Optimizer v3.1')); }
+                    catch (e: any) { notify(String(e)); }
+                    finally { setBusy(false); }
+                  }}
+                >
+                  <ShieldCheck size={14} /> {fa ? 'ساخت نقطه بازگشت ویندوز' : 'Create Restore Point'}
+                </button>
               </div>
 
-              {/* CPU-Z Style Full Hardware Specification Cards */}
               <div className="cpuz-grid">
                 <div className="cpuz-card">
-                  <strong style={{ display: 'block', marginBottom: 8, color: '#38bdf8' }}>CPU (Processor)</strong>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Model</span><span dir="ltr">{hw?.cpu_name || '...'}</span></div>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Cores / Threads</span><span dir="ltr">{hw ? `${hw.cpu_cores}C / ${hw.cpu_threads}T` : '...'}</span></div>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Base Clock</span><span dir="ltr">{hw ? `${hw.cpu_freq_mhz} MHz` : '...'}</span></div>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>System Form</span><span>{hw ? (hw.is_laptop ? 'Laptop (Battery)' : 'Desktop PC') : '...'}</span></div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+                    <strong style={{ color: '#60a5fa' }}>CPU (Processor)</strong>
+                    <strong style={{ fontFamily: 'Consolas, monospace', color: '#60a5fa' }}>{live ? `${live.cpu_usage.toFixed(0)}%` : '--'}</strong>
+                  </div>
+                  <div className="cpuz-row"><span>Model</span><strong style={{ direction: 'ltr' }}>{hw?.cpu_name || '...'}</strong></div>
+                  <div className="cpuz-row"><span>Cores / Threads</span><strong>{hw ? `${hw.cpu_cores}C / ${hw.cpu_threads}T` : '--'}</strong></div>
+                  <div className="cpuz-row"><span>Max Clock</span><strong>{hw?.cpu_max_mhz ? `${hw.cpu_max_mhz} MHz` : '--'}</strong></div>
                 </div>
 
                 <div className="cpuz-card">
-                  <strong style={{ display: 'block', marginBottom: 8, color: '#c4b5fd' }}>Graphics (GPU)</strong>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Card</span><span dir="ltr">{hw?.gpu_name || '...'}</span></div>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Vendor</span><span>{hw?.gpu_vendor || '...'}</span></div>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Driver Version</span><span dir="ltr">{hw?.gpu_driver || '...'}</span></div>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Reported VRAM</span><span dir="ltr">{hw && hw.gpu_vram_gb > 0 ? `${hw.gpu_vram_gb} GB` : 'WDDM Shared'}</span></div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+                    <strong style={{ color: '#c084fc' }}>GPU (Graphics)</strong>
+                    <strong style={{ fontFamily: 'Consolas, monospace', color: '#c084fc' }}>
+                      {live && live.gpu_usage !== null ? `${live.gpu_usage.toFixed(0)}%` : 'N/A'}
+                    </strong>
+                  </div>
+                  <div className="cpuz-row"><span>Adapter</span><strong style={{ direction: 'ltr' }}>{hw?.gpu_name || '...'}</strong></div>
+                  <div className="cpuz-row"><span>VRAM</span><strong>{hw?.gpu_vram_gb ? `${hw.gpu_vram_gb} GB` : '--'}</strong></div>
+                  <div className="cpuz-row"><span>Driver</span><strong style={{ direction: 'ltr' }}>{hw?.gpu_driver || '--'}</strong></div>
                 </div>
 
                 <div className="cpuz-card">
-                  <strong style={{ display: 'block', marginBottom: 8, color: '#34d399' }}>Mainboard &amp; Memory</strong>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Motherboard</span><span dir="ltr">{hw?.motherboard || '...'}</span></div>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>BIOS</span><span dir="ltr">{hw?.bios_version || '...'}</span></div>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Total RAM</span><span dir="ltr">{hw ? `${hw.ram_total_gb} GB (${hw.ram_speed_mhz})` : '...'}</span></div>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Primary Disk</span><span>{hw?.primary_storage_type || '...'}</span></div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+                    <strong style={{ color: '#34d399' }}>Memory (RAM)</strong>
+                    <strong style={{ fontFamily: 'Consolas, monospace', color: '#34d399' }}>{live ? `${live.ram_percent.toFixed(0)}%` : '--'}</strong>
+                  </div>
+                  <div className="cpuz-row"><span>Usage</span><strong>{live ? `${live.ram_used_gb} / ${live.ram_total_gb} GB` : '--'}</strong></div>
+                  <div className="cpuz-row"><span>Speed</span><strong>{hw?.ram_speed_mhz ? `${hw.ram_speed_mhz} MHz` : '--'}</strong></div>
+                  <div className="cpuz-row"><span>Modules</span><strong>{hw?.ram_slots || '--'}</strong></div>
                 </div>
 
                 <div className="cpuz-card">
-                  <strong style={{ display: 'block', marginBottom: 8, color: '#fbbf24' }}>OS &amp; Volumes</strong>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Windows</span><span dir="ltr">{hw?.os_name || '...'}</span></div>
-                  <div className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Build</span><span dir="ltr">{hw?.os_build || '...'}</span></div>
-                  {(hw?.disks || []).slice(0, 3).map((d, i) => (
-                    <div key={i} className="cpuz-row"><span style={{ color: 'var(--muted)' }}>Drive {i + 1}</span><span dir="ltr">{d}</span></div>
-                  ))}
+                  <div style={{ marginBottom: 8 }}><strong style={{ color: '#fcd34d' }}>Mainboard &amp; OS</strong></div>
+                  <div className="cpuz-row"><span>Board</span><strong style={{ direction: 'ltr' }}>{hw?.motherboard || '...'}</strong></div>
+                  <div className="cpuz-row"><span>BIOS</span><strong style={{ direction: 'ltr' }}>{hw?.bios_version || '--'}</strong></div>
+                  <div className="cpuz-row"><span>Storage</span><strong style={{ direction: 'ltr' }}>{hw?.storage_summary || '--'}</strong></div>
+                  <div className="cpuz-row"><span>OS Build</span><strong style={{ direction: 'ltr' }}>{hw ? `${hw.is_win11 ? 'Win 11' : 'Win 10'} (${hw.os_build})` : '--'}</strong></div>
                 </div>
               </div>
             </div>
           )}
 
-          {/* ==================== 2. TWEAKS WITH HOVER EXPERT INSPECTOR ==================== */}
+          {/* ==================== 2. TWEAKS & SERVICES (EXPERT PANEL) ==================== */}
           {tab === 'tweaks' && (
             <div>
               <div className="card" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                <input className="input" style={{ flex: 1, minWidth: 180 }} placeholder={fa ? 'جستجوی توییک...' : 'Search tweaks...'} value={search} onChange={(e) => setSearch(e.target.value)} />
-                {(['all', 'privacy', 'performance', 'ui', 'updates'] as const).map((c) => (
-                  <button key={c} className={`btn sm ${tweakCat === c ? 'primary' : ''}`} onClick={() => setTweakCat(c)}>{c.toUpperCase()}</button>
+                <button className={`btn sm ${tweakSub === 'tweaks' ? 'primary' : ''}`} onClick={() => setTweakSub('tweaks')}>
+                  <Sliders size={13} /> {fa ? 'توییک‌های رجیستری' : 'Registry Tweaks'}
+                </button>
+                <button className={`btn sm ${tweakSub === 'services' ? 'primary' : ''}`} onClick={() => setTweakSub('services')}>
+                  <Server size={13} /> {fa ? 'سرویس‌های کلیدی ویندوز' : 'Key Windows Services'}
+                </button>
+                <input className="input" style={{ flex: 1, minWidth: 180 }} placeholder={fa ? 'جستجو...' : 'Search...'} value={search} onChange={(e) => setSearch(e.target.value)} />
+                {tweakSub === 'tweaks' && (['all', 'privacy', 'performance', 'ui', 'updates'] as const).map((c) => (
+                  <button key={c} className={`btn sm ${tweakCat === c ? 'amber' : ''}`} onClick={() => setTweakCat(c)}>{c.toUpperCase()}</button>
                 ))}
-                <span style={{ fontSize: 11, color: 'var(--muted)' }}>
-                  {fa ? '💡 ماوس را روی هر گزینه ببرید تا تحلیل تخصصی + پیامد ۲ ماه بعد سمت چپ نمایش داده شود.' : '💡 Hover any tweak to inspect long-term impact & hardware-specific verdict.'}
-                </span>
               </div>
 
-              <div className="expert-split">
-                <div>
-                  {filteredTweaks.map((tw) => {
-                    const applied = !!tweakStatus[tw.id];
-                    const verdict = evaluateForHardware(tw.hw_rule, hw);
-                    return (
-                      <div
-                        key={tw.id}
-                        className={`item-row ${hoverTweak.id === tw.id ? 'focused' : ''}`}
-                        onMouseEnter={() => setHoverTweak(tw)}
-                        onClick={() => setHoverTweak(tw)}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          <div style={{ flex: 1, minWidth: 200 }}>
-                            <div style={{ fontWeight: 800, fontSize: 12.5 }}>{fa ? tw.title_fa : tw.title_en}</div>
-                            <div style={{ display: 'flex', gap: 5, marginTop: 5, flexWrap: 'wrap' }}>
-                              <span className="badge info">{tw.os}</span>
-                              <span className={`badge ${verdict.level}`}>{fa ? verdict.badge_fa : verdict.badge_en}</span>
-                              <span className={`badge ${applied ? 'safe' : 'optional'}`}>{applied ? (fa ? 'اعمال شده' : 'Applied') : (fa ? 'پیش‌فرض' : 'Default')}</span>
+              {tweakSub === 'tweaks' ? (
+                <div className="split-expert">
+                  <div>
+                    {TWEAKS_CATALOG.filter((tw) => {
+                      if (tweakCat !== 'all' && tw.category !== tweakCat) return false;
+                      const q = search.trim().toLowerCase();
+                      return !q || tw.title_en.toLowerCase().includes(q) || tw.title_fa.includes(q);
+                    }).map((tw) => {
+                      const applied = !!tweakStatus[tw.id];
+                      const active = hoveredTweak.id === tw.id;
+                      return (
+                        <div key={tw.id} className={`row-item ${active ? 'active' : ''}`} onMouseEnter={() => setHoveredTweak(tw)} onClick={() => setHoveredTweak(tw)}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                            <div>
+                              <div style={{ fontWeight: 800, fontSize: 13 }}>{fa ? tw.title_fa : tw.title_en}</div>
+                              <div style={{ display: 'flex', gap: 5, marginTop: 5, flexWrap: 'wrap' }}>
+                                <span className="badge info">{tw.os}</span>
+                                <span className={`badge ${tw.risk === 'safe' ? 'safe' : 'caution'}`}>{tw.risk.toUpperCase()}</span>
+                                <span className={`badge ${applied ? 'safe' : 'caution'}`}>{applied ? (fa ? 'اعمال‌شده' : 'Applied') : (fa ? 'پیش‌فرض' : 'Default')}</span>
+                              </div>
                             </div>
-                          </div>
-                          <div>
                             {!applied ? (
-                              <button
-                                className="btn primary sm"
-                                disabled={busy}
-                                onClick={async (e) => {
-                                  e.stopPropagation();
-                                  setBusy(true);
-                                  try { notify(await api.applyTweak(tw.title_en, tw.actions)); await refreshTweaks(); }
-                                  catch (err: any) { notify(String(err)); }
-                                  finally { setBusy(false); }
-                                }}
-                              >
-                                {fa ? 'اعمال' : 'Apply'}
-                              </button>
+                              <button className="btn primary sm" disabled={busy} onClick={async (e) => {
+                                e.stopPropagation(); setBusy(true);
+                                try { notify(await api.applyTweak(tw.title_en, tw.actions)); await refreshTweaks(); }
+                                catch (err: any) { notify(String(err)); } finally { setBusy(false); }
+                              }}>{fa ? 'اعمال' : 'Apply'}</button>
                             ) : (
-                              <button
-                                className="btn sm"
-                                disabled={busy}
-                                onClick={async (e) => {
-                                  e.stopPropagation();
-                                  setBusy(true);
-                                  try { notify(await api.revertTweak(tw.title_en, tw.actions)); await refreshTweaks(); }
-                                  catch (err: any) { notify(String(err)); }
-                                  finally { setBusy(false); }
-                                }}
-                              >
-                                <RotateCcw size={12} /> {fa ? 'برگشت' : 'Revert'}
-                              </button>
+                              <button className="btn sm" disabled={busy} onClick={async (e) => {
+                                e.stopPropagation(); setBusy(true);
+                                try { notify(await api.revertTweak(tw.title_en, tw.actions)); await refreshTweaks(); }
+                                catch (err: any) { notify(String(err)); } finally { setBusy(false); }
+                              }}><RotateCcw size={12} /> {fa ? 'برگشت' : 'Revert'}</button>
                             )}
                           </div>
                         </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Live Expert Inspector (NO forced 1-2 month box unless genuine risk exists!) */}
+                  {(() => {
+                    const verdict = evaluateHardwareVerdict(hw, hoveredTweak, fa);
+                    return (
+                      <div className="inspector-sticky">
+                        <strong style={{ color: '#60a5fa', fontSize: 13.5 }}>{fa ? hoveredTweak.title_fa : hoveredTweak.title_en}</strong>
+                        <div className={`insp-box ${verdict.tone}`}>
+                          <strong style={{ display: 'block', marginBottom: 3 }}>🧠 {fa ? 'پیشنهاد برای سخت‌افزار دقیق شما:' : 'Verdict for Your Exact Hardware:'}</strong>
+                          {verdict.text}
+                        </div>
+                        <div className="insp-box">
+                          <strong style={{ display: 'block', marginBottom: 3, color: '#93c5fd' }}>⚙️ {fa ? 'دقیقاً چه کار می‌کند؟' : 'What does it actually do?'}</strong>
+                          {fa ? hoveredTweak.what_fa : hoveredTweak.what_en}
+                        </div>
+                        {(hoveredTweak.longTerm_fa || hoveredTweak.longTerm_en) && (
+                          <div className="insp-box warn">
+                            <strong style={{ display: 'block', marginBottom: 3, color: '#fcd34d' }}>⚠️ {fa ? 'پیامد واقعی در استفاده بلندمدت:' : 'Real Long-Term Consequence:'}</strong>
+                            {fa ? hoveredTweak.longTerm_fa : hoveredTweak.longTerm_en}
+                          </div>
+                        )}
+                        <div className="insp-box">
+                          <strong style={{ display: 'block', marginBottom: 3, color: '#c084fc' }}>🪟 {fa ? 'واقعیت رفتار مایکروسافت (بدون تعارف):' : 'Microsoft Reality Check:'}</strong>
+                          {fa ? hoveredTweak.msReality_fa : hoveredTweak.msReality_en}
+                        </div>
+                        <div className="code-block">
+                          {hoveredTweak.actions.map((a, i) => <div key={i}>{a.path}\{a.name} = {a.apply_value}</div>)}
+                        </div>
                       </div>
                     );
-                  })}
+                  })()}
                 </div>
-
-                {/* Sticky Hover Expert Panel */}
-                {(() => {
-                  const v = evaluateForHardware(hoverTweak.hw_rule, hw);
-                  return (
-                    <aside className="inspector-pane">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--accent)', fontWeight: 800 }}>
-                        <Info size={15} /> {fa ? 'تحلیل کارشناسی زنده' : 'Live Expert Inspector'}
+              ) : (
+                <div className="split-expert">
+                  <div>
+                    {CURATED_SERVICES.map((cs) => {
+                      const liveSvc = services.find((s) => s.name.toLowerCase() === cs.name.toLowerCase());
+                      const active = hoveredService.name === cs.name;
+                      return (
+                        <div key={cs.name} className={`row-item ${active ? 'active' : ''}`} onMouseEnter={() => setHoveredService(cs)} onClick={() => setHoveredService(cs)}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                            <div>
+                              <div style={{ fontWeight: 800, fontSize: 13 }}>{fa ? cs.title_fa : cs.title_en}</div>
+                              <div style={{ display: 'flex', gap: 5, marginTop: 5 }}>
+                                <span className="badge info">{cs.name}</span>
+                                <span className={`badge ${liveSvc?.status === 'Running' ? 'safe' : 'caution'}`}>
+                                  {liveSvc ? `${liveSvc.status} • ${liveSvc.start_type}` : '...'}
+                                </span>
+                              </div>
+                            </div>
+                            <div style={{ display: 'flex', gap: 4 }}>
+                              {(['Automatic', 'Manual', 'Disabled'] as const).map((mode) => (
+                                <button key={mode} className={`btn sm ${liveSvc?.start_type === mode ? 'primary' : ''}`} disabled={busy || liveSvc?.start_type === mode}
+                                  onClick={async (e) => {
+                                    e.stopPropagation(); setBusy(true);
+                                    try { notify(await api.setServiceMode(cs.name, liveSvc?.start_type || 'Manual', mode)); await refreshServices(); }
+                                    catch (err: any) { notify(String(err)); } finally { setBusy(false); }
+                                  }}>{mode}</button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {(() => {
+                    const verdict = evaluateHardwareVerdict(hw, hoveredService, fa);
+                    return (
+                      <div className="inspector-sticky">
+                        <strong style={{ color: '#60a5fa', fontSize: 13.5 }}>{fa ? hoveredService.title_fa : hoveredService.title_en}</strong>
+                        <div className={`insp-box ${verdict.tone}`}>{verdict.text}</div>
+                        <div className="insp-box">
+                          <strong style={{ display: 'block', marginBottom: 3, color: '#93c5fd' }}>⚙️ {fa ? 'کاربرد واقعی سرویس:' : 'What it does:'}</strong>
+                          {fa ? hoveredService.what_fa : hoveredService.what_en}
+                        </div>
+                        {(hoveredService.longTerm_fa || hoveredService.longTerm_en) && (
+                          <div className="insp-box warn">
+                            <strong style={{ display: 'block', marginBottom: 3, color: '#fcd34d' }}>⚠️ {fa ? 'پیامد واقعی در بلندمدت:' : 'Long-Term Consequence:'}</strong>
+                            {fa ? hoveredService.longTerm_fa : hoveredService.longTerm_en}
+                          </div>
+                        )}
+                        <div className="insp-box">
+                          <strong style={{ display: 'block', marginBottom: 3, color: '#c084fc' }}>🪟 {fa ? 'واقعیت رفتار ویندوز:' : 'Windows Reality:'}</strong>
+                          {fa ? hoveredService.msReality_fa : hoveredService.msReality_en}
+                        </div>
                       </div>
-                      <strong style={{ fontSize: 13 }}>{fa ? hoverTweak.title_fa : hoverTweak.title_en}</strong>
-
-                      <div className="ins-box" style={{ borderColor: v.level === 'recommended' ? '#10b981' : v.level === 'avoid' ? '#ef4444' : '#f59e0b' }}>
-                        <span className="ins-title" style={{ color: v.level === 'recommended' ? '#34d399' : v.level === 'avoid' ? '#f87171' : '#fbbf24' }}>
-                          🧠 {fa ? 'پیشنهاد برای سخت‌افزار واقعی شما:' : 'Verdict for your exact hardware:'}
-                        </span>
-                        <div>{fa ? v.reason_fa : v.reason_en}</div>
-                      </div>
-
-                      <div className="ins-box">
-                        <span className="ins-title" style={{ color: '#93c5fd' }}>⚙️ {fa ? 'دقیقاً چه کار می‌کند؟' : 'What does it do?'}</span>
-                        <div>{fa ? hoverTweak.what_fa : hoverTweak.what_en}</div>
-                      </div>
-
-                      <div className="ins-box">
-                        <span className="ins-title" style={{ color: '#fbbf24' }}>⏳ {fa ? 'پیامدهای بلندمدت (۱ تا ۲ ماه بعد):' : '1–2 Month Consequence:'}</span>
-                        <div>{fa ? hoverTweak.long_term_fa : hoverTweak.long_term_en}</div>
-                      </div>
-
-                      <div className="ins-box">
-                        <span className="ins-title" style={{ color: '#c4b5fd' }}>🪟 {fa ? 'رفتار ویندوز و آپدیت مایکروسافت:' : 'Microsoft Update Behavior:'}</span>
-                        <div>{fa ? hoverTweak.ms_behavior_fa : hoverTweak.ms_behavior_en}</div>
-                      </div>
-
-                      <div style={{ fontSize: 10, fontFamily: 'Consolas, monospace', color: 'var(--muted)', direction: 'ltr', wordBreak: 'break-all' }}>
-                        {hoverTweak.actions.map((a, i) => <div key={i}>{a.path}\{a.name} = {a.apply_value}</div>)}
-                      </div>
-                    </aside>
-                  );
-                })()}
-              </div>
+                    );
+                  })()}
+                </div>
+              )}
             </div>
           )}
 
-          {/* ==================== 3. UNIFIED APPS & DEBLOATER (FIXED OFFICIAL UNINSTALLER!) ==================== */}
+          {/* ==================== 3. UNIFIED APPS, SORTING, 3-STAGE ICONS & DEBLOATER ==================== */}
           {tab === 'apps' && (
             <div>
-              <div className="card" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <button className={`btn sm ${appSubTab === 'third_party' ? 'primary' : ''}`} onClick={() => setAppSubTab('third_party')}>
-                    {fa ? 'نرم‌افزارهای نصبی (Third-Party)' : 'Third-Party Apps'} ({installedApps.filter(a => a.category === 'third_party').length})
-                  </button>
-                  <button className={`btn sm ${appSubTab === 'microsoft' ? 'primary' : ''}`} onClick={() => setAppSubTab('microsoft')}>
-                    {fa ? 'برنامه‌های مایکروسافت' : 'Microsoft Apps'} ({installedApps.filter(a => a.category === 'microsoft').length})
-                  </button>
-                  <button className={`btn sm ${appSubTab === 'bloat' ? 'primary' : ''}`} onClick={() => setAppSubTab('bloat')}>
-                    {fa ? 'اپ‌های پیش‌فرض استور (دیبلوتر)' : 'Windows Store Debloater'} ({BLOAT_CATALOG.filter(b => isAppxInstalled(b.id)).length})
-                  </button>
-                </div>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <input className="input" style={{ width: 200 }} placeholder={fa ? 'جستجو...' : 'Search...'} value={search} onChange={(e) => setSearch(e.target.value)} />
-                  <button className="btn sm" onClick={() => { refreshApps(); refreshAppx(); }} disabled={busy}><RefreshCw size={13} /></button>
-                </div>
+              <div className="card" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button className={`btn sm ${appsSub === 'programs' ? 'primary' : ''}`} onClick={() => setAppsSub('programs')}>
+                  <Package size={13} /> {fa ? `نرم‌افزارهای نصبی (${installedApps.length})` : `Installed Programs (${installedApps.length})`}
+                </button>
+                <button className={`btn sm ${appsSub === 'bloat' ? 'primary' : ''}`} onClick={() => setAppsSub('bloat')}>
+                  <Box size={13} /> {fa ? 'دیبلوتر اپ‌های استور ویندوز' : 'Windows Store Bloatware'}
+                </button>
+                <input className="input" style={{ flex: 1, minWidth: 180 }} placeholder={fa ? 'جستجوی برنامه یا ناشر...' : 'Search app or publisher...'} value={search} onChange={(e) => setSearch(e.target.value)} />
+                {appsSub === 'programs' && (
+                  <>
+                    {(['all', 'third_party', 'microsoft'] as const).map((f) => (
+                      <button key={f} className={`btn sm ${appCatFilter === f ? 'amber' : ''}`} onClick={() => setAppCatFilter(f)}>
+                        {f === 'all' ? (fa ? 'همه' : 'All') : f === 'third_party' ? 'Third-Party' : 'Microsoft'}
+                      </button>
+                    ))}
+                    {selectedBatchApps.length > 0 && (
+                      <button className="btn danger sm" disabled={busy} onClick={() => runBatchUninstall(selectedBatchApps)}>
+                        <Trash2 size={13} /> {fa ? `حذف گروهی (${selectedBatchApps.length})` : `Batch Uninstall (${selectedBatchApps.length})`}
+                      </button>
+                    )}
+                  </>
+                )}
+                <button className="btn sm" disabled={busy} onClick={() => { refreshApps(); refreshAppx(); }}>
+                  <RefreshCw size={13} />
+                </button>
               </div>
 
-              {/* Live Uninstall Progress Bar */}
               {uninstallProgress && (
-                <div className="card" style={{ borderColor: 'var(--accent)' }}>
+                <div className="card" style={{ borderColor: 'var(--amber)' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 6 }}>
-                    <strong>{fa ? `در حال اجرای آنیستالر رسمی (${uninstallProgress.cur} از ${uninstallProgress.total}): ${uninstallProgress.name}` : `Running official uninstaller (${uninstallProgress.cur}/${uninstallProgress.total}): ${uninstallProgress.name}`}</strong>
-                    <span>{Math.round((uninstallProgress.cur / uninstallProgress.total) * 100)}%</span>
+                    <strong>{fa ? `در حال حذف رسمی: ${uninstallProgress.name}` : `Uninstalling: ${uninstallProgress.name}`}</strong>
+                    <span>{uninstallProgress.cur} / {uninstallProgress.total}</span>
                   </div>
                   <div className="prog-track">
-                    <div className="prog-fill" style={{ width: `${(uninstallProgress.cur / uninstallProgress.total) * 100}%` }} />
+                    <div className="prog-fill" style={{ width: `${Math.round((uninstallProgress.cur / uninstallProgress.total) * 100)}%` }} />
                   </div>
                 </div>
               )}
 
-              {/* Post-Uninstall Leftover Scan Prompt */}
-              {postUninstallPrompt && (
-                <div className="card" style={{ borderColor: '#10b981', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-                  <div style={{ fontSize: 12.5 }}>
-                    <CheckCircle2 size={15} color="#34d399" style={{ verticalAlign: 'middle', marginInlineEnd: 6 }} />
-                    {fa
-                      ? `حذف «${postUninstallPrompt.display_name}» تمام شد. آیا می‌خواهید پوشه‌ها و کلیدهای رجیستری جامانده (Leftovers) را اسکن کنیم؟`
-                      : `Uninstall of "${postUninstallPrompt.display_name}" finished. Scan for leftover files & registry keys?`}
-                  </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button className="btn green sm" onClick={() => openLeftoverScan(postUninstallPrompt)}>
-                      <Search size={13} /> {fa ? 'بله، اسکن ردپاها' : 'Yes, Scan Leftovers'}
-                    </button>
-                    <button className="btn sm" onClick={() => setPostUninstallPrompt(null)}>{fa ? 'فعلاً نه' : 'Dismiss'}</button>
-                  </div>
-                </div>
-              )}
-
-              {/* SUB-TAB A & B: Win32 Apps Table (Icons + Date + Size + Batch Uninstall) */}
-              {appSubTab !== 'bloat' ? (
+              {appsSub === 'programs' ? (
                 <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
-                  {selectedWin32Count > 0 && (
-                    <div style={{ padding: '8px 12px', background: 'rgba(239,68,68,0.14)', borderBottom: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <strong style={{ fontSize: 12 }}>{fa ? `${selectedWin32Count} برنامه برای حذف گروهی انتخاب شده` : `${selectedWin32Count} app(s) selected for batch uninstall`}</strong>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          className="btn danger sm"
-                          disabled={busy}
-                          onClick={() => runUninstallQueue(filteredWin32Apps.filter((a) => selectedAppIds[a.id]))}
-                        >
-                          <Trash2 size={13} /> {fa ? 'حذف گروهی انتخاب‌شده‌ها' : 'Batch Uninstall Selected'}
-                        </button>
-                        <button className="btn sm" onClick={() => setSelectedAppIds({})}>{fa ? 'لغو انتخاب' : 'Clear'}</button>
-                      </div>
-                    </div>
-                  )}
-
-                  <div style={{ maxHeight: '60vh', overflowY: 'auto' }}>
-                    <table className="app-table">
+                  <div style={{ maxHeight: '62vh', overflowY: 'auto' }}>
+                    <table className="data-table">
                       <thead>
                         <tr>
-                          <th style={{ width: 32 }}></th>
-                          <th>{fa ? 'نام برنامه و ناشر' : 'Application & Publisher'}</th>
-                          <th style={{ width: 95 }}>{fa ? 'نسخه' : 'Version'}</th>
-                          <th style={{ width: 95 }}>{fa ? 'تاریخ نصب' : 'Installed'}</th>
-                          <th style={{ width: 85 }}>{fa ? 'حجم' : 'Size'}</th>
+                          <th style={{ width: 34 }}></th>
+                          <th className="sortable" onClick={() => toggleSort('name')}>
+                            {fa ? 'برنامه و ناشر' : 'Application & Publisher'} {sortBy === 'name' && (sortDir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                          </th>
+                          <th>{fa ? 'نسخه' : 'Version'}</th>
+                          <th className="sortable" onClick={() => toggleSort('date')}>
+                            {fa ? 'تاریخ نصب' : 'Installed'} {sortBy === 'date' && (sortDir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                          </th>
+                          <th className="sortable" onClick={() => toggleSort('size')}>
+                            {fa ? 'حجم' : 'Size'} {sortBy === 'size' && (sortDir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
+                          </th>
                           <th style={{ width: 175 }}>{fa ? 'عملیات' : 'Actions'}</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {filteredWin32Apps.map((app) => (
+                        {sortedFilteredApps.map((app) => (
                           <tr key={app.id}>
                             <td>
-                              <input
-                                type="checkbox"
-                                checked={!!selectedAppIds[app.id]}
-                                onChange={(e) => setSelectedAppIds((p) => ({ ...p, [app.id]: e.target.checked }))}
-                              />
+                              <input type="checkbox" checked={!!selectedAppIds[app.id]}
+                                onChange={(e) => setSelectedAppIds((p) => ({ ...p, [app.id]: e.target.checked }))} />
                             </td>
                             <td>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
                                 {appIcons[app.id] ? (
-                                  <img src={appIcons[app.id]} className="app-ico" alt="" />
+                                  <img src={appIcons[app.id]} alt="" style={{ width: 22, height: 22, borderRadius: 4, flexShrink: 0 }} />
                                 ) : (
-                                  <div className="app-ico" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                                    <Package size={13} color="var(--muted)" />
+                                  <div style={{ width: 22, height: 22, borderRadius: 5, background: '#1e293b', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 10, fontWeight: 800, color: '#93c5fd', flexShrink: 0 }}>
+                                    {app.display_name.slice(0, 1).toUpperCase()}
                                   </div>
                                 )}
-                                <div>
+                                <div style={{ minWidth: 0 }}>
                                   <div style={{ fontWeight: 700 }}>{app.display_name}</div>
                                   <div style={{ fontSize: 10.5, color: 'var(--muted)' }}>{app.publisher || 'Unknown'}</div>
                                 </div>
@@ -788,17 +713,22 @@ export default function App() {
                             </td>
                             <td style={{ fontFamily: 'Consolas, monospace', fontSize: 11 }}>{app.version || '-'}</td>
                             <td style={{ fontFamily: 'Consolas, monospace', fontSize: 11, color: 'var(--muted)' }}>{app.install_date || '-'}</td>
-                            <td style={{ fontFamily: 'Consolas, monospace', fontSize: 11 }}>
-                              {app.estimated_size_kb > 0 ? fmtBytes(app.estimated_size_kb * 1024) : '-'}
-                            </td>
+                            <td style={{ fontFamily: 'Consolas, monospace', fontSize: 11 }}>{app.estimated_size_kb > 0 ? fmtBytes(app.estimated_size_kb * 1024) : '-'}</td>
                             <td>
                               <div style={{ display: 'flex', gap: 5 }}>
-                                <button className="btn danger sm" disabled={busy} onClick={() => runUninstallQueue([app])}>
-                                  <Trash2 size={12} /> {fa ? 'حذف رسمی' : 'Uninstall'}
+                                <button className="btn danger sm" disabled={busy} onClick={() => runBatchUninstall([app])}>
+                                  <Trash2 size={12} /> {fa ? 'حذف' : 'Uninstall'}
                                 </button>
-                                <button className="btn sm" disabled={busy} onClick={() => openLeftoverScan(app)} title="Scan Leftovers">
-                                  <Search size={12} />
-                                </button>
+                                <button className="btn sm" disabled={busy} title={fa ? 'اسکن عمیق ردپاها (فایل، شورتکات، MuiCache، BAM)' : 'Deep Leftover Scan'}
+                                  onClick={async () => {
+                                    setBusy(true);
+                                    try {
+                                      const items = await api.scanLeftovers(app.display_name, app.publisher, app.install_location);
+                                      const sel: Record<string, boolean> = {};
+                                      items.forEach((it) => (sel[it.path] = true));
+                                      setLeftoverModal({ appName: app.display_name, items, selected: sel });
+                                    } catch (e: any) { notify(String(e)); } finally { setBusy(false); }
+                                  }}><Search size={12} /></button>
                               </div>
                             </td>
                           </tr>
@@ -808,380 +738,339 @@ export default function App() {
                   </div>
                 </div>
               ) : (
-                /* SUB-TAB C: Windows Store Preinstalled Bloatware (Unified with Hover Expert Panel) */
-                <div className="expert-split">
+                <div className="split-expert">
                   <div>
-                    {selectedBloatCount > 0 && (
-                      <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderColor: '#ef4444' }}>
-                        <strong>{fa ? `${selectedBloatCount} اپ پیش‌فرض انتخاب شده` : `${selectedBloatCount} preinstalled app(s) selected`}</strong>
-                        <button
-                          className="btn danger sm"
-                          disabled={busy}
-                          onClick={async () => {
-                            const targets = BLOAT_CATALOG.filter((b) => selectedBloatIds[b.id]);
-                            setBusy(true);
-                            try {
-                              for (let i = 0; i < targets.length; i++) {
-                                setUninstallProgress({ cur: i + 1, total: targets.length, name: targets[i].name_en });
-                                await api.removeAppx(targets[i].id);
-                              }
-                              setSelectedBloatIds({});
-                              await refreshAppx();
-                              notify(fa ? 'اپ‌های انتخاب‌شده با موفقیت حذف شدند.' : 'Selected bloatware removed.');
-                            } catch (e: any) { notify(String(e)); }
-                            finally { setUninstallProgress(null); setBusy(false); }
-                          }}
-                        >
-                          <Trash2 size={12} /> {fa ? 'حذف گروهی اپ‌های انتخابی' : 'Remove Selected'}
-                        </button>
-                      </div>
-                    )}
-
-                    {BLOAT_CATALOG.filter((b) => !search.trim() || b.name_fa.includes(search) || b.name_en.toLowerCase().includes(search.toLowerCase())).map((b) => {
-                      const inst = isAppxInstalled(b.id);
+                    {BLOATWARE_CATALOG.map((b) => {
+                      const inst = installedAppx.some((p) => p.name.toLowerCase().includes(b.pattern.toLowerCase()));
                       return (
-                        <div
-                          key={b.id}
-                          className={`item-row ${hoverBloat.id === b.id ? 'focused' : ''}`}
-                          onMouseEnter={() => setHoverBloat(b)}
-                          onClick={() => setHoverBloat(b)}
-                          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            <input
-                              type="checkbox"
-                              disabled={!inst}
-                              checked={!!selectedBloatIds[b.id]}
-                              onChange={(e) => setSelectedBloatIds((p) => ({ ...p, [b.id]: e.target.checked }))}
-                            />
+                        <div key={b.id} className={`row-item ${hoveredBloat.id === b.id ? 'active' : ''}`} onMouseEnter={() => setHoveredBloat(b)}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                             <div>
-                              <div style={{ fontWeight: 800, fontSize: 12.5 }}>{fa ? b.name_fa : b.name_en}</div>
-                              <div style={{ display: 'flex', gap: 5, marginTop: 3 }}>
-                                <span className={`badge ${b.group === 'caution' ? 'caution' : 'safe'}`}>{b.group === 'caution' ? (fa ? 'با احتیاط' : 'Caution') : (fa ? 'امن' : 'Safe')}</span>
-                                <span className={`badge ${inst ? 'info' : 'safe'}`}>{inst ? (fa ? 'نصب‌شده' : 'Installed') : (fa ? 'حذف‌شده' : 'Not Installed')}</span>
+                              <div style={{ fontWeight: 800, fontSize: 13 }}>{fa ? b.name_fa : b.name_en}</div>
+                              <div style={{ display: 'flex', gap: 5, marginTop: 4 }}>
+                                <span className={`badge ${b.risk === 'safe' ? 'safe' : 'caution'}`}>{b.risk}</span>
+                                <span className={`badge ${inst ? 'info' : 'safe'}`}>{inst ? (fa ? 'نصب‌شده' : 'Installed') : (fa ? 'حذف‌شده' : 'Removed')}</span>
                               </div>
                             </div>
-                          </div>
-                          <button
-                            className="btn danger sm"
-                            disabled={busy || !inst}
-                            onClick={async (e) => {
-                              e.stopPropagation();
+                            <button className="btn danger sm" disabled={busy || !inst} onClick={async () => {
                               setBusy(true);
-                              try { notify(await api.removeAppx(b.id)); await refreshAppx(); }
-                              catch (err: any) { notify(String(err)); }
-                              finally { setBusy(false); }
-                            }}
-                          >
-                            <Trash2 size={12} /> {fa ? 'حذف' : 'Remove'}
-                          </button>
+                              try { notify(await api.removeAppx(b.pattern)); await refreshAppx(); }
+                              catch (e: any) { notify(String(e)); } finally { setBusy(false); }
+                            }}><Trash2 size={12} /> {fa ? 'حذف' : 'Remove'}</button>
+                          </div>
                         </div>
                       );
                     })}
                   </div>
-
-                  <aside className="inspector-pane">
-                    <div style={{ color: 'var(--accent)', fontWeight: 800 }}>📦 {fa ? 'توضیح اپ پیش‌فرض ویندوز' : 'Preinstalled App Info'}</div>
-                    <strong>{fa ? hoverBloat.name_fa : hoverBloat.name_en}</strong>
-                    <div className="ins-box"><span className="ins-title">{fa ? 'چیست؟' : 'What is it?'}</span>{hoverBloat.what_fa}</div>
-                    <div className="ins-box"><span className="ins-title" style={{ color: '#fbbf24' }}>{fa ? 'پیامد حذف:' : 'Removal Impact:'}</span>{hoverBloat.long_term_fa}</div>
-                  </aside>
+                  <div className="inspector-sticky">
+                    <strong style={{ color: '#60a5fa' }}>{fa ? hoveredBloat.name_fa : hoveredBloat.name_en}</strong>
+                    <div className="insp-box">{fa ? hoveredBloat.what_fa : hoveredBloat.what_en}</div>
+                    {(hoveredBloat.longTerm_fa || hoveredBloat.longTerm_en) && (
+                      <div className="insp-box warn">
+                        <strong style={{ display: 'block', marginBottom: 3, color: '#fcd34d' }}>⚠️ {fa ? 'هشدار مهم:' : 'Important Note:'}</strong>
+                        {fa ? hoveredBloat.longTerm_fa : hoveredBloat.longTerm_en}
+                      </div>
+                    )}
+                    <div className="code-block">{hoveredBloat.pattern}</div>
+                  </div>
                 </div>
               )}
             </div>
           )}
 
-          {/* ==================== 4. WINDOWS SERVICES WITH HOVER EXPERT PANEL ==================== */}
-          {tab === 'services' && (
+          {/* ==================== 4. COMPLETE STARTUP MANAGER (+ TASK SCHEDULER) ==================== */}
+          {tab === 'startup' && (
             <div>
               <div className="card" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                <input className="input" style={{ flex: 1, minWidth: 180 }} placeholder={fa ? 'جستجوی سرویس...' : 'Search services...'} value={search} onChange={(e) => setSearch(e.target.value)} />
-                <button className={`btn sm ${svcFilter === 'curated' ? 'primary' : ''}`} onClick={() => setSvcFilter('curated')}>{fa ? 'سرویس‌های کلیدی (با تحلیل تخصصی)' : 'Key Services (Explained)'}</button>
-                <button className={`btn sm ${svcFilter === 'all' ? 'primary' : ''}`} onClick={() => setSvcFilter('all')}>{fa ? 'همه سرویس‌ها' : 'All'} ({services.length})</button>
+                <input className="input" style={{ flex: 1, minWidth: 200 }} placeholder={fa ? 'جستجو در تمام استارتاپ‌ها و تسک‌ها...' : 'Search startup entries & scheduled tasks...'} value={search} onChange={(e) => setSearch(e.target.value)} />
+                {(['all', 'enabled', 'disabled', 'tasks'] as const).map((f) => (
+                  <button key={f} className={`btn sm ${startupFilter === f ? 'primary' : ''}`} onClick={() => setStartupFilter(f)}>
+                    {f === 'all' ? (fa ? `همه (${startupItems.length})` : `All (${startupItems.length})`)
+                      : f === 'enabled' ? (fa ? 'فعال' : 'Enabled')
+                      : f === 'disabled' ? (fa ? 'غیرفعال' : 'Disabled')
+                      : 'Task Scheduler'}
+                  </button>
+                ))}
+                <button className="btn sm" disabled={busy} onClick={refreshStartup}><RefreshCw size={13} /></button>
               </div>
 
-              <div className="expert-split">
+              <div className="split-expert">
                 <div>
-                  {filteredServices.slice(0, 120).map((s) => {
-                    const info = curatedSvcMap.get(s.name.toLowerCase());
+                  {filteredStartup.map((item) => {
+                    const info = analyzeStartupItem(item.name, item.command, item.location, fa);
                     return (
-                      <div
-                        key={s.name}
-                        className={`item-row ${info && hoverSvc.name === info.name ? 'focused' : ''}`}
-                        onMouseEnter={() => { if (info) setHoverSvc(info); }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          <div>
-                            <div style={{ fontWeight: 800, fontSize: 12.5 }}>{info ? (fa ? info.title_fa : info.title_en) : s.display_name}</div>
-                            <div style={{ display: 'flex', gap: 5, marginTop: 4 }}>
-                              <span className="badge info">{s.name}</span>
-                              <span className={`badge ${s.status === 'Running' ? 'safe' : 'optional'}`}>{s.status} • {s.start_type}</span>
+                      <div key={item.id} className={`row-item ${hoveredStartup?.id === item.id ? 'active' : ''}`} onMouseEnter={() => setHoveredStartup(item)} onClick={() => setHoveredStartup(item)}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <strong style={{ fontSize: 13 }}>{item.name}</strong>
+                              <span className="badge info">{item.location}</span>
+                              <span className={`badge ${item.enabled ? 'safe' : 'caution'}`}>{item.enabled ? 'ON' : 'OFF'}</span>
+                              <span className="badge info">{info.impact}</span>
+                            </div>
+                            <div style={{ fontSize: 10.5, color: 'var(--muted)', fontFamily: 'Consolas, monospace', direction: 'ltr', textAlign: 'start', marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {item.command}
                             </div>
                           </div>
-                          <div style={{ display: 'flex', gap: 4 }}>
-                            {(['Automatic', 'Manual', 'Disabled'] as const).map((m) => (
-                              <button
-                                key={m}
-                                className={`btn sm ${s.start_type === m ? 'primary' : ''}`}
-                                disabled={busy || s.start_type === m}
-                                onClick={async () => {
-                                  setBusy(true);
-                                  try { notify(await api.setServiceMode(s.name, s.start_type, m)); await refreshServices(); }
-                                  catch (err: any) { notify(String(err)); }
-                                  finally { setBusy(false); }
-                                }}
-                              >
-                                {m}
-                              </button>
-                            ))}
-                          </div>
+                          <button className={`btn sm ${item.enabled ? 'danger' : 'green'}`} disabled={busy}
+                            onClick={async (e) => {
+                              e.stopPropagation(); setBusy(true);
+                              try { notify(await api.toggleStartup(item.location, item.name, item.reg_path, !item.enabled)); await refreshStartup(); }
+                              catch (err: any) { notify(String(err)); } finally { setBusy(false); }
+                            }}>
+                            {item.enabled ? (fa ? 'غیرفعال' : 'Disable') : (fa ? 'فعال' : 'Enable')}
+                          </button>
                         </div>
                       </div>
                     );
                   })}
                 </div>
 
-                {(() => {
-                  const v = evaluateForHardware(hoverSvc.hw_rule, hw);
+                {hoveredStartup && (() => {
+                  const a = analyzeStartupItem(hoveredStartup.name, hoveredStartup.command, hoveredStartup.location, fa);
                   return (
-                    <aside className="inspector-pane">
-                      <div style={{ color: 'var(--accent)', fontWeight: 800 }}>🔧 {fa ? 'تحلیل کارشناسی سرویس' : 'Service Expert Analysis'}</div>
-                      <strong>{fa ? hoverSvc.title_fa : hoverSvc.title_en}</strong>
-                      <div className="ins-box" style={{ borderColor: v.level === 'recommended' ? '#10b981' : '#f59e0b' }}>
-                        <span className="ins-title">🧠 {fa ? 'پیشنهاد برای سخت‌افزار شما:' : 'Hardware Verdict:'}</span>
-                        {fa ? v.reason_fa : v.reason_en}
+                    <div className="inspector-sticky">
+                      <strong style={{ color: '#60a5fa' }}>🚀 {hoveredStartup.name}</strong>
+                      <div className="insp-box">
+                        <strong style={{ display: 'block', marginBottom: 3, color: '#93c5fd' }}>{fa ? 'این مورد چیست؟' : 'What is it?'}</strong>
+                        {a.what}
                       </div>
-                      <div className="ins-box"><span className="ins-title" style={{ color: '#93c5fd' }}>{fa ? 'کاربرد واقعی سرویس:' : 'Function:'}</span>{fa ? hoverSvc.what_fa : hoverSvc.what_en}</div>
-                      <div className="ins-box"><span className="ins-title" style={{ color: '#fbbf24' }}>{fa ? 'پیامد ۱ تا ۲ ماه بعد:' : 'Long-term Effect:'}</span>{fa ? hoverSvc.long_term_fa : hoverSvc.long_term_en}</div>
-                      <div className="ins-box"><span className="ins-title" style={{ color: '#c4b5fd' }}>{fa ? 'رفتار ویندوز:' : 'Windows Behavior:'}</span>{hoverSvc.ms_behavior_fa}</div>
-                    </aside>
+                      <div className="insp-box good">
+                        <strong style={{ display: 'block', marginBottom: 3, color: '#6ee7b7' }}>{fa ? 'اگر غیرفعال شود:' : 'If Disabled:'}</strong>
+                        {a.ifDisabled}
+                      </div>
+                      <div className="insp-box">
+                        <strong style={{ display: 'block', marginBottom: 3, color: '#fcd34d' }}>{fa ? 'اگر فعال بماند:' : 'If Kept Enabled:'}</strong>
+                        {a.ifEnabled}
+                      </div>
+                      <div className="code-block">{hoveredStartup.command}</div>
+                    </div>
                   );
                 })()}
               </div>
             </div>
           )}
 
-          {/* ==================== 5. STARTUP ANALYZER WITH HOVER EXPLANATION ==================== */}
-          {tab === 'startup' && (
-            <div className="expert-split">
-              <div>
-                <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span>{fa ? `${startupItems.length} برنامه در استارتاپ (ماوس را روی هر ردیف ببرید تا توضیح اثر خاموش کردنش را ببینید)` : `${startupItems.length} startup items (hover any row for impact analysis)`}</span>
-                  <button className="btn sm" onClick={refreshStartup} disabled={busy}><RefreshCw size={13} /></button>
-                </div>
-
-                {startupItems.map((it) => {
-                  const kb = analyzeStartupEntry(it.name, it.command);
-                  return (
-                    <div
-                      key={it.id}
-                      className={`item-row ${hoverStartup?.id === it.id ? 'focused' : ''}`}
-                      onMouseEnter={() => setHoverStartup(it)}
-                      onClick={() => setHoverStartup(it)}
-                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}
-                    >
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <strong>{it.name}</strong>
-                          <span className="badge info">{it.location}</span>
-                          <span className={`badge ${kb.impact === 'high' ? 'danger' : kb.impact === 'medium' ? 'caution' : 'safe'}`}>
-                            {fa ? (kb.impact === 'high' ? 'تأثیر بالا روی بوت' : kb.impact === 'medium' ? 'تأثیر متوسط' : 'سبک') : `${kb.impact} impact`}
-                          </span>
-                          <span className={`badge ${it.enabled ? 'safe' : 'optional'}`}>{it.enabled ? 'ON' : 'OFF'}</span>
-                        </div>
-                        <div style={{ fontSize: 10.5, color: 'var(--muted)', fontFamily: 'Consolas, monospace', direction: 'ltr', textAlign: 'start', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 4 }}>
-                          {it.command}
-                        </div>
-                      </div>
-                      <button
-                        className={`btn sm ${it.enabled ? 'danger' : 'green'}`}
-                        disabled={busy || it.location === 'Folder'}
-                        onClick={async (e) => {
-                          e.stopPropagation();
-                          setBusy(true);
-                          try { notify(await api.toggleStartup(it.location, it.name, !it.enabled)); await refreshStartup(); }
-                          catch (err: any) { notify(String(err)); }
-                          finally { setBusy(false); }
-                        }}
-                      >
-                        {it.enabled ? (fa ? 'غیرفعال' : 'Disable') : (fa ? 'فعال' : 'Enable')}
-                      </button>
-                    </div>
-                  );
-                })}
+          {/* ==================== 5. FULL-WIDTH UPDATES, DRIVERS & DOWNLOAD MANAGER ==================== */}
+          {tab === 'updates' && (
+            <div>
+              <div className="card" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button className={`btn sm ${updSub === 'software' ? 'primary' : ''}`} onClick={() => setUpdSub('software')}>
+                  <RefreshCw size={13} /> {fa ? 'آپدیت نرم‌افزارها (تمام‌عرض)' : 'Software Updates'}
+                </button>
+                <button className={`btn sm ${updSub === 'drivers' ? 'primary' : ''}`} onClick={() => setUpdSub('drivers')}>
+                  <HardDrive size={13} /> {fa ? 'درایورهای سیستم' : 'System Drivers'}
+                </button>
+                <button className={`btn sm ${updSub === 'downloader' ? 'primary' : ''}`} onClick={() => setUpdSub('downloader')}>
+                  <Download size={13} /> {fa ? 'دانلود منیجر داخلی + ZIP' : 'Direct Downloader'}
+                </button>
+                <div style={{ flex: 1 }} />
+                {updSub === 'software' && (
+                  <button className="btn green sm" disabled={busy} onClick={refreshOutdated}>
+                    <Search size={13} /> {fa ? 'اسکن نسخه‌های قدیمی (WinGet)' : 'Scan Outdated Apps'}
+                  </button>
+                )}
+                {updSub === 'drivers' && (
+                  <button className="btn green sm" disabled={busy} onClick={refreshDrivers}>
+                    <RefreshCw size={13} /> {fa ? 'اسکن درایورها' : 'Scan Drivers'}
+                  </button>
+                )}
               </div>
 
-              <aside className="inspector-pane">
-                <div style={{ color: 'var(--accent)', fontWeight: 800 }}>🚀 {fa ? 'تحلیلگر برنامه استارتاپ' : 'Startup Entry Analysis'}</div>
-                {hoverStartup ? (() => {
-                  const kb = analyzeStartupEntry(hoverStartup.name, hoverStartup.command);
-                  return (
-                    <>
-                      <strong>{hoverStartup.name}</strong>
-                      <div className="ins-box"><span className="ins-title" style={{ color: '#93c5fd' }}>{fa ? 'این برنامه چیست؟' : 'What is it?'}</span>{kb.what_fa}</div>
-                      <div className="ins-box"><span className="ins-title" style={{ color: kb.safe_disable ? '#34d399' : '#f87171' }}>{fa ? 'اگر خاموشش کنید چه می‌شود؟' : 'If Disabled:'}</span>{kb.off_fa}</div>
-                      <div className="ins-box"><span className="ins-title" style={{ color: '#fbbf24' }}>{fa ? 'اگر روشن بماند چه می‌شود؟' : 'If Kept Enabled:'}</span>{kb.on_fa}</div>
-                    </>
-                  );
-                })() : (
-                  <div style={{ color: 'var(--muted)' }}>{fa ? 'ماوس را روی یکی از آیتم‌های استارتاپ ببرید.' : 'Hover a startup item to inspect it.'}</div>
-                )}
-              </aside>
+              {updSub === 'software' && (
+                <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+                  {outdatedApps.length === 0 ? (
+                    <div style={{ padding: 36, textAlign: 'center', color: 'var(--muted)' }}>
+                      {fa ? 'روی «اسکن نسخه‌های قدیمی» بزن تا نرم‌افزارهایی که نسخه جدیدتر دارند لیست شوند. برای هر برنامه می‌توانی لینک دانلود دلخواهت را برای همیشه ذخیره کنی.' : 'Click Scan Outdated Apps to compare your installed versions against the latest available releases.'}
+                    </div>
+                  ) : (
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>{fa ? 'نام برنامه' : 'Application'}</th>
+                          <th>{fa ? 'نسخه فعلی شما' : 'Your Version'}</th>
+                          <th>{fa ? 'جدیدترین نسخه' : 'Latest Version'}</th>
+                          <th>{fa ? 'منبع ذخیره شما' : 'Saved Source'}</th>
+                          <th style={{ width: 290 }}>{fa ? 'عملیات' : 'Actions'}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {outdatedApps.map((app) => {
+                          const savedUrl = savedSources[app.id] || savedSources[app.name];
+                          return (
+                            <tr key={app.id}>
+                              <td>
+                                <strong>{app.name}</strong>
+                                <div style={{ fontSize: 10.5, color: 'var(--muted)', fontFamily: 'Consolas, monospace' }}>{app.id}</div>
+                              </td>
+                              <td><span className="badge caution">{app.installed}</span></td>
+                              <td><span className="badge safe">{app.available}</span></td>
+                              <td style={{ fontSize: 11, color: savedUrl ? '#6ee7b7' : 'var(--muted)' }}>
+                                {savedUrl ? '✅ Saved' : (fa ? 'تنظیم نشده' : 'Not set')}
+                              </td>
+                              <td>
+                                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                                  <button className="btn primary sm" disabled={busy} onClick={async () => {
+                                    setBusy(true);
+                                    try { notify(await api.wingetInstallOrUpgrade(app.id, true)); await refreshOutdated(); }
+                                    catch (e: any) { notify(String(e)); } finally { setBusy(false); }
+                                  }}>WinGet</button>
+                                  <button className="btn sm" onClick={() => setSourceModal({ key: app.id, title: app.name, url: savedUrl || '' })}>
+                                    <Link2 size={12} /> {fa ? 'تنظیم لینک' : 'Set Source'}
+                                  </button>
+                                  {savedUrl && (
+                                    <button className="btn green sm" disabled={busy} onClick={() => startDirectDownload(savedUrl)}>
+                                      <Download size={12} /> {fa ? 'دانلود از منبع' : 'Fetch'}
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              )}
+
+              {updSub === 'drivers' && (
+                <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+                  <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--border)', fontSize: 12, color: 'var(--muted)' }}>
+                    {fa
+                      ? 'نسخه فعلی و تاریخ درایورهای اصلی شما نمایش داده می‌شود. از دکمه صفحه رسمی سازنده نسخه جدید را چک کن؛ اگر لینک دانلود مستقیم گرفتی، ذخیره یا با دانلود منیجر داخلی دریافت کن.'
+                      : 'Compare your current driver version/date against the official vendor page, or save a direct download link for one-click fetch.'}
+                  </div>
+                  <div style={{ maxHeight: '58vh', overflowY: 'auto' }}>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>{fa ? 'قطعه و سازنده' : 'Device & Provider'}</th>
+                          <th>{fa ? 'نسخه فعلی شما' : 'Installed Version'}</th>
+                          <th>{fa ? 'تاریخ درایور' : 'Driver Date'}</th>
+                          <th style={{ width: 280 }}>{fa ? 'عملیات' : 'Actions'}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {drivers.map((d, idx) => {
+                          const key = 'drv_' + d.device_name;
+                          const savedUrl = savedSources[key];
+                          const isOld = d.date && Number(d.date.slice(0, 4)) <= 2024;
+                          return (
+                            <tr key={idx}>
+                              <td>
+                                <strong>{d.device_name}</strong>
+                                <div style={{ fontSize: 10.5, color: 'var(--muted)' }}>{d.provider} • {d.class_name}</div>
+                              </td>
+                              <td style={{ fontFamily: 'Consolas, monospace', fontSize: 11 }}>{d.version}</td>
+                              <td>
+                                <span className={`badge ${isOld ? 'caution' : 'safe'}`}>{d.date || '-'}</span>
+                              </td>
+                              <td>
+                                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                                  <button className="btn primary sm" onClick={() => api.openUrl(d.official_url)}>
+                                    <ExternalLink size={12} /> {fa ? 'صفحه رسمی' : 'Official'}
+                                  </button>
+                                  <button className="btn sm" onClick={() => setSourceModal({ key, title: d.device_name, url: savedUrl || '' })}>
+                                    <Link2 size={12} /> {fa ? 'لینک دانلود' : 'Set URL'}
+                                  </button>
+                                  {savedUrl && (
+                                    <button className="btn green sm" disabled={busy} onClick={() => startDirectDownload(savedUrl)}>
+                                      <Download size={12} /> {fa ? 'دانلود' : 'Download'}
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {updSub === 'downloader' && (
+                <div>
+                  <div className="card">
+                    <strong style={{ display: 'block', marginBottom: 8 }}>{fa ? 'دانلود منیجر داخلی + اکسترکت خودکار ZIP' : 'Built-in Direct Download Manager + Auto-ZIP Extract'}</strong>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+                      <input className="input" style={{ flex: 1, minWidth: 260, direction: 'ltr' }} placeholder="https://... (.exe / .msi / .zip)" value={dlUrl} onChange={(e) => setDlUrl(e.target.value)} />
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                        <input type="checkbox" checked={dlAutoExtract} onChange={(e) => setDlAutoExtract(e.target.checked)} />
+                        {fa ? 'اکسترکت خودکار ZIP' : 'Auto-Extract ZIP'}
+                      </label>
+                      <button className="btn primary" disabled={busy || !dlUrl.trim()} onClick={() => startDirectDownload(dlUrl)}>
+                        <Download size={14} /> {fa ? 'شروع دانلود' : 'Start Download'}
+                      </button>
+                    </div>
+                    {dlProg && (
+                      <div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, marginBottom: 5 }}>
+                          <span>{dlProg.status.toUpperCase()} • {dlProg.speed_mbps} MB/s</span>
+                          <span>{fmtBytes(dlProg.downloaded)} {dlProg.total > 0 ? `/ ${fmtBytes(dlProg.total)}` : ''}</span>
+                        </div>
+                        <div className="prog-track">
+                          <div className="prog-fill" style={{ width: `${dlProg.total > 0 ? Math.min(100, Math.round((dlProg.downloaded / dlProg.total) * 100)) : (dlProg.status === 'done' ? 100 : 50)}%` }} />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {dlHistory.map((item, i) => (
+                    <div key={i} className="row-item" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <div style={{ direction: 'ltr', fontFamily: 'Consolas, monospace', fontSize: 11 }}>
+                        <div>📦 {item.saved_path}</div>
+                        {item.extracted_dir && <div style={{ color: '#6ee7b7' }}>📂 Extracted: {item.extracted_dir}</div>}
+                      </div>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        {item.launchable_exe && (
+                          <button className="btn green sm" onClick={() => api.launchFile(item.launchable_exe!)}>
+                            <Sparkles size={12} /> {fa ? 'اجرای نصاب' : 'Run Installer'}
+                          </button>
+                        )}
+                        <button className="btn sm" onClick={() => api.launchFile(item.extracted_dir || item.saved_path)}>
+                          <FolderOpen size={12} /> {fa ? 'باز کردن' : 'Open'}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
-          {/* ==================== 6. UPDATES, DRIVERS & DIRECT DOWNLOAD MANAGER ==================== */}
-          {tab === 'updates' && (
+          {/* ==================== 6. FRESH WINDOWS ESSENTIALS (DirectX, VC++, .NET) ==================== */}
+          {tab === 'essentials' && (
             <div>
-              {/* Built-in Streaming Download Manager + Auto ZIP Extract */}
-              <div className="card" style={{ borderColor: 'var(--accent)' }}>
-                <strong style={{ display: 'block', marginBottom: 6, color: 'var(--accent)', fontSize: 13.5 }}>
-                  ⬇️ {fa ? 'دانلود منیجر داخلی با اکسترکت خودکار ZIP (هر لینک مستقیمی که خودتان بدهید)' : 'Built-in Direct Download Manager + Auto-Extract ZIP'}
-                </strong>
-                <div style={{ fontSize: 11.5, color: 'var(--muted)', marginBottom: 9 }}>
+              <div className="card">
+                <strong style={{ fontSize: 15, color: '#fcd34d' }}>✨ {fa ? 'پیش‌نیازهای ضروری پس از نصب ویندوز تازه' : 'Fresh Windows Post-Install Essentials'}</strong>
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
                   {fa
-                    ? 'لینک مستقیم فایل درایور یا نرم‌افزار را از صفحه رسمی سازنده یا هر منبع دلخواه خودتان اینجا قرار دهید؛ برنامه با سرعت بالا دانلود، در صورت ZIP بودن اکسترکت و آماده اجرا می‌کند.'
-                    : 'Paste any direct download URL (driver installer, portable app, or .zip archive). Horizon downloads, auto-extracts ZIPs, and lets you launch immediately.'}
+                    ? 'نصب یک‌کلیکی دایرکت‌ایکس، Visual C++، .NET و WebView2 از مخزن رسمی مایکروسافت (WinGet) یا دانلود مستقیم از لینک رسمی.'
+                    : 'One-click install of DirectX, Visual C++ Redistributables, .NET Desktop Runtimes & WebView2 via official Microsoft WinGet packages.'}
                 </div>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                  <input
-                    className="input"
-                    style={{ flex: 1, minWidth: 260, direction: 'ltr' }}
-                    placeholder="https://example.com/setup.exe or archive.zip"
-                    value={dlUrl}
-                    onChange={(e) => setDlUrl(e.target.value)}
-                  />
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11.5, cursor: 'pointer' }}>
-                    <input type="checkbox" checked={dlAutoExtract} onChange={(e) => setDlAutoExtract(e.target.checked)} />
-                    {fa ? 'اکسترکت خودکار ZIP' : 'Auto-Extract ZIP'}
-                  </label>
-                  <button className="btn primary" disabled={busy || !dlUrl.trim()} onClick={() => handleStartDirectDownload()}>
-                    <Download size={14} /> {fa ? 'شروع دانلود' : 'Download'}
-                  </button>
-                </div>
-
-                {dlProgress && (
-                  <div style={{ marginTop: 10 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, marginBottom: 4 }}>
-                      <span>{dlProgress.status === 'extracting' ? (fa ? 'در حال اکسترکت فایل ZIP...' : 'Extracting ZIP...') : `${fmtBytes(dlProgress.downloaded)} / ${dlProgress.total ? fmtBytes(dlProgress.total) : '?'}`}</span>
-                      <span dir="ltr">{dlProgress.speed_mbps > 0 ? `${dlProgress.speed_mbps} MB/s` : dlProgress.status}</span>
-                    </div>
-                    <div className="prog-track">
-                      <div className="prog-fill" style={{ width: `${dlProgress.total > 0 ? Math.min(100, (dlProgress.downloaded / dlProgress.total) * 100) : (dlProgress.status === 'done' ? 100 : 40)}%` }} />
-                    </div>
-                  </div>
-                )}
-
-                {dlResult && (
-                  <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 8, background: 'rgba(16,185,129,0.14)', border: '1px solid #10b981', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                    <span style={{ fontSize: 11.5, direction: 'ltr' }}>✅ {dlResult.extracted_dir || dlResult.saved_path}</span>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      {dlResult.launchable_exe && (
-                        <button className="btn green sm" onClick={() => api.launchFile(dlResult.launchable_exe!)}>
-                          <Play size={12} /> {fa ? 'اجرای نصاب' : 'Run Installer'}
-                        </button>
-                      )}
-                      <button className="btn sm" onClick={() => api.launchFile(dlResult.extracted_dir || dlResult.saved_path)}>
-                        <FolderOpen size={12} /> {fa ? 'باز کردن پوشه' : 'Open'}
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
 
-              {/* Outdated Software Scanner (WinGet) & Official Drivers */}
               <div className="cpuz-grid">
-                <div className="card" style={{ marginBottom: 0 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                    <strong>🔄 {fa ? 'تشخیص نرم‌افزارهای قدیمی (WinGet)' : 'Outdated Software Detector'}</strong>
-                    <button
-                      className="btn sm primary"
-                      disabled={busy}
-                      onClick={async () => {
+                {FRESH_ESSENTIALS.map((es) => (
+                  <div key={es.id} className="cpuz-card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, marginBottom: 5 }}>
+                        <strong style={{ fontSize: 13 }}>{es.name}</strong>
+                        <span className="badge info">{es.category}</span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--muted)', lineHeight: 1.6 }}>{fa ? es.desc_fa : es.desc_en}</div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button className="btn primary sm" disabled={busy} onClick={async () => {
                         setBusy(true);
-                        try { setOutdatedApps(await api.checkWingetUpdates()); }
-                        catch (e: any) { notify(String(e)); }
-                        finally { setBusy(false); }
-                      }}
-                    >
-                      <RefreshCw size={12} /> {fa ? 'اسکن نسخه‌ها' : 'Scan Versions'}
-                    </button>
-                  </div>
-                  <div style={{ maxHeight: 230, overflowY: 'auto' }}>
-                    {outdatedApps.length === 0 ? (
-                      <div style={{ fontSize: 11.5, color: 'var(--muted)', padding: 12 }}>
-                        {fa ? 'روی «اسکن نسخه‌ها» بزنید تا نرم‌افزارهای نیازمند آپدیت نمایش داده شوند.' : 'Click Scan Versions to check installed apps via WinGet.'}
-                      </div>
-                    ) : outdatedApps.map((a, i) => (
-                      <div key={i} className="cpuz-row" style={{ alignItems: 'center' }}>
-                        <span style={{ fontWeight: 700 }}>{a.name}</span>
-                        <span className="badge caution" dir="ltr">{a.installed} → {a.available}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="card" style={{ marginBottom: 0 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                    <strong>🧩 {fa ? 'درایورهای کلیدی + صفحه رسمی سازنده' : 'Key Drivers + Official Pages'}</strong>
-                    <button
-                      className="btn sm primary"
-                      disabled={busy}
-                      onClick={async () => {
-                        setBusy(true);
-                        try { setDrivers(await api.listKeyDrivers()); }
-                        catch (e: any) { notify(String(e)); }
-                        finally { setBusy(false); }
-                      }}
-                    >
-                      <RefreshCw size={12} /> {fa ? 'بررسی درایورها' : 'Scan Drivers'}
-                    </button>
-                  </div>
-                  <div style={{ maxHeight: 230, overflowY: 'auto' }}>
-                    {drivers.length === 0 ? (
-                      <div style={{ fontSize: 11.5, color: 'var(--muted)', padding: 12 }}>
-                        {fa ? 'درایورهای گرافیک، شبکه و صدا را اسکن کنید تا نسخه فعلی و لینک صفحه رسمی AMD/NVIDIA/Intel نمایش داده شود.' : 'Scan Display, Network & Audio drivers with official vendor links.'}
-                      </div>
-                    ) : drivers.map((d, i) => (
-                      <div key={i} className="cpuz-row" style={{ alignItems: 'center' }}>
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{d.device_name}</div>
-                          <div style={{ fontSize: 10.5, color: 'var(--muted)' }} dir="ltr">v{d.version} • {d.date}</div>
-                        </div>
-                        <button className="btn sm" onClick={() => api.openUrl(d.official_url)}>
-                          <ExternalLink size={11} /> {fa ? 'صفحه رسمی' : 'Official'}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* Custom User Download Sources Bookmarks */}
-              <div className="card" style={{ marginTop: 12 }}>
-                <strong style={{ display: 'block', marginBottom: 8 }}>🔖 {fa ? 'منابع دانلود دلخواه شما (سایت‌های مرجع شخصی)' : 'Your Custom Software Sources'}</strong>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-                  <input className="input" style={{ width: 180 }} placeholder={fa ? 'نام برنامه / منبع' : 'Name (e.g. AIMP)'} value={newSrcName} onChange={(e) => setNewSrcName(e.target.value)} />
-                  <input className="input" style={{ flex: 1, minWidth: 220, direction: 'ltr' }} placeholder="https://..." value={newSrcPage} onChange={(e) => setNewSrcPage(e.target.value)} />
-                  <button
-                    className="btn sm green"
-                    onClick={() => {
-                      if (!newSrcName.trim() || !newSrcPage.trim()) return;
-                      setSavedSources((p) => [{ id: 's_' + Date.now(), name: newSrcName.trim(), pageUrl: newSrcPage.trim(), directUrl: '' }, ...p]);
-                      setNewSrcName(''); setNewSrcPage('');
-                    }}
-                  >
-                    + {fa ? 'افزودن منبع' : 'Add Source'}
-                  </button>
-                </div>
-                {savedSources.map((s) => (
-                  <div key={s.id} className="cpuz-row" style={{ alignItems: 'center' }}>
-                    <strong>{s.name}</strong>
-                    <span style={{ color: 'var(--muted)', fontSize: 11, direction: 'ltr', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>{s.pageUrl}</span>
-                    <div style={{ display: 'flex', gap: 5 }}>
-                      <button className="btn sm" onClick={() => api.openUrl(s.pageUrl)}><ExternalLink size={11} /> {fa ? 'باز کردن' : 'Open'}</button>
-                      <button className="btn sm primary" onClick={() => setDlUrl(s.pageUrl)}>{fa ? 'قرار در دانلودر' : 'To Downloader'}</button>
-                      <button className="btn sm danger" onClick={() => setSavedSources((p) => p.filter((x) => x.id !== s.id))}><Trash2 size={11} /></button>
+                        try { notify(await api.wingetInstallOrUpgrade(es.wingetId, false)); }
+                        catch (e: any) { notify(String(e)); } finally { setBusy(false); }
+                      }}><Download size={12} /> {fa ? 'نصب یک‌کلیکی' : 'Install (WinGet)'}</button>
+                      <button className="btn sm" onClick={() => api.openUrl(es.officialUrl)}>
+                        <ExternalLink size={12} /> {fa ? 'لینک رسمی' : 'Official'}
+                      </button>
                     </div>
                   </div>
                 ))}
@@ -1189,171 +1078,153 @@ export default function App() {
             </div>
           )}
 
-          {/* ==================== 7. SAFE CLEANER ==================== */}
+          {/* ==================== 7. CLEANER & SNAPSHOTS ==================== */}
           {tab === 'cleaner' && (
-            <div>
-              <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-                <div>
-                  <strong style={{ fontSize: 15, color: 'var(--accent2)' }}>{fmtBytes(totalCleanBytes)}</strong>{' '}
-                  <span style={{ fontSize: 12, color: 'var(--muted)' }}>{fa ? 'فضای قابل آزادسازی (بدون حذف رمزها و کوکی‌ها)' : 'reclaimable (passwords & cookies safe)'}</span>
-                </div>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button className="btn sm" disabled={busy} onClick={refreshCleaner}><RefreshCw size={13} /> {fa ? 'اسکن' : 'Scan'}</button>
-                  <button
-                    className="btn primary sm"
-                    disabled={busy}
-                    onClick={async () => {
+            <div className="split-expert">
+              <div className="card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                  <strong>{fa ? 'پاک‌سازی فایل‌های موقت' : 'System Junk Cleaner'}</strong>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button className="btn sm" disabled={busy} onClick={refreshCleaner}><RefreshCw size={12} /> {fa ? 'اسکن' : 'Scan'}</button>
+                    <button className="btn primary sm" disabled={busy} onClick={async () => {
                       const ids = Object.keys(cleanSel).filter((k) => cleanSel[k]);
                       if (!ids.length) return;
                       setBusy(true);
                       try {
                         const r = await api.runCleaner(ids);
-                        notify(fa ? `پاک‌سازی انجام شد: ${fmtBytes(r.freed_bytes)} (${r.deleted_files} فایل)` : `Freed ${fmtBytes(r.freed_bytes)}`);
+                        notify(fa ? `${fmtBytes(r.freed_bytes)} آزاد شد (${r.deleted_files} فایل)` : `Freed ${fmtBytes(r.freed_bytes)}`);
                         await refreshCleaner();
-                      } catch (e: any) { notify(String(e)); }
-                      finally { setBusy(false); }
-                    }}
-                  >
-                    <Trash2 size={13} /> {fa ? 'پاک‌سازی انتخاب‌شده‌ها' : 'Clean Selected'}
-                  </button>
+                      } catch (e: any) { notify(String(e)); } finally { setBusy(false); }
+                    }}><Trash2 size={12} /> {fa ? 'پاک‌سازی' : 'Clean'}</button>
+                  </div>
                 </div>
-              </div>
-              <div className="cpuz-grid">
                 {CLEANER_TARGETS.map((c) => (
-                  <label key={c.id} className="cpuz-card" style={{ display: 'flex', gap: 10, cursor: 'pointer' }}>
-                    <input type="checkbox" checked={!!cleanSel[c.id]} onChange={(e) => setCleanSel((p) => ({ ...p, [c.id]: e.target.checked }))} />
-                    <div style={{ flex: 1 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
-                        <strong style={{ fontSize: 12 }}>{fa ? c.title_fa : c.title_en}</strong>
-                        <span className="badge info">{fmtBytes(cleanStats[c.id]?.size_bytes || 0)}</span>
-                      </div>
-                      <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>{c.desc_fa}</div>
-                    </div>
+                  <label key={c.id} className="row-item" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <input type="checkbox" checked={!!cleanSel[c.id]} onChange={(e) => setCleanSel((p) => ({ ...p, [c.id]: e.target.checked }))} />
+                      <span>{fa ? c.title_fa : c.title_en}</span>
+                    </span>
+                    <span className="badge info">{fmtBytes(cleanStats[c.id]?.size_bytes || 0)}</span>
                   </label>
                 ))}
               </div>
-            </div>
-          )}
 
-          {/* ==================== 8. SNAPSHOTS & REVERT ==================== */}
-          {tab === 'snapshots' && (
-            <div>
-              <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <button
-                  className="btn primary sm"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try { notify(await api.createRestorePoint('Horizon Optimizer v3 Point')); }
-                    catch (e: any) { notify(String(e)); }
-                    finally { setBusy(false); }
-                  }}
-                >
-                  <ShieldCheck size={14} /> {fa ? 'ساخت Windows Restore Point' : 'Create Restore Point'}
-                </button>
-                <button className="btn sm" onClick={refreshSnapshots}><RefreshCw size={13} /></button>
+              <div className="card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                  <strong>{fa ? 'اسنپ‌شات‌های بازگشت خودکار' : 'Automatic Revert Snapshots'}</strong>
+                  <button className="btn sm" onClick={refreshSnapshots}><RefreshCw size={12} /></button>
+                </div>
+                {snapshots.length === 0 ? (
+                  <div style={{ color: 'var(--muted)', fontSize: 12, textAlign: 'center', padding: 24 }}>
+                    {fa ? 'هنوز تغییری ثبت نشده است.' : 'No snapshots yet.'}
+                  </div>
+                ) : (
+                  snapshots.map((s) => (
+                    <div key={s.id} className="row-item" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <div>
+                        <strong style={{ fontSize: 12 }}>{s.label}</strong>
+                        <div style={{ fontSize: 10.5, color: 'var(--muted)' }}>{new Date(s.created_at).toLocaleString()}</div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 5 }}>
+                        <button className="btn green sm" disabled={busy} onClick={async () => {
+                          setBusy(true);
+                          try { notify(await api.restoreSnapshot(s.id)); } catch (e: any) { notify(String(e)); } finally { setBusy(false); }
+                        }}><RotateCcw size={12} /> {fa ? 'بازگشت' : 'Revert'}</button>
+                        <button className="btn danger sm" onClick={async () => { await api.deleteSnapshot(s.id); await refreshSnapshots(); }}>
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
               </div>
-              {snapshots.length === 0 ? (
-                <div className="card" style={{ textAlign: 'center', color: 'var(--muted)', padding: 30 }}>
-                  {fa ? 'هنوز اسنپ‌شاتی ثبت نشده؛ قبل از هر توییک یا تغییر سرویس، نسخه پشتیبان دقیق اینجا ذخیره می‌شود.' : 'No snapshots yet.'}
-                </div>
-              ) : snapshots.map((s) => (
-                <div key={s.id} className="item-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                  <div>
-                    <strong>{s.label}</strong> <span className="badge info">{s.category}</span>
-                    <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 3 }}>{new Date(s.created_at).toLocaleString()}</div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      className="btn green sm"
-                      disabled={busy}
-                      onClick={async () => {
-                        setBusy(true);
-                        try { notify(await api.restoreSnapshot(s.id)); }
-                        catch (e: any) { notify(String(e)); }
-                        finally { setBusy(false); }
-                      }}
-                    >
-                      <RotateCcw size={12} /> {fa ? 'بازگردانی' : 'Restore'}
-                    </button>
-                    <button className="btn danger sm" onClick={async () => { await api.deleteSnapshot(s.id); await refreshSnapshots(); }}><Trash2 size={12} /></button>
-                  </div>
-                </div>
-              ))}
             </div>
           )}
         </div>
-      </div>
+      </main>
 
-      {/* Leftovers Scanner Modal */}
+      {/* Deep Leftovers Modal (Folders, Shortcuts .lnk, Registry Keys, MuiCache, BAM) */}
       {leftoverModal && (
         <div className="modal-bg" onClick={() => setLeftoverModal(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
             <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong>{fa ? `ردپاهای جامانده از ${leftoverModal.app.display_name} (${leftoverModal.items.length})` : `Leftovers for ${leftoverModal.app.display_name}`}</strong>
+              <strong>{fa ? `ردپاهای کشف‌شده برای ${leftoverModal.appName} (${leftoverModal.items.length})` : `Deep Leftovers for ${leftoverModal.appName} (${leftoverModal.items.length})`}</strong>
               <button className="btn sm" onClick={() => setLeftoverModal(null)}><X size={13} /></button>
             </div>
             <div style={{ padding: 14, overflowY: 'auto', flex: 1 }}>
               {leftoverModal.items.length === 0 ? (
-                <div style={{ textAlign: 'center', color: '#34d399', padding: 24 }}>{fa ? 'کاملاً تمیز! هیچ پوشه یا کلید رجیستری جامانده‌ای پیدا نشد.' : 'Clean! No leftovers found.'}</div>
-              ) : leftoverModal.items.map((it) => (
-                <label key={it.path} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 9px', borderRadius: 7, background: 'var(--bg)', marginBottom: 5, cursor: 'pointer', fontSize: 11.5 }}>
-                  <input type="checkbox" checked={!!leftoverModal.sel[it.path]} onChange={(e) => setLeftoverModal((p) => p ? { ...p, sel: { ...p.sel, [it.path]: e.target.checked } } : null)} />
-                  <span className={`badge ${it.kind === 'folder' ? 'info' : 'caution'}`}>{it.kind}</span>
-                  <span dir="ltr" style={{ flex: 1, fontFamily: 'Consolas, monospace', overflow: 'hidden', textOverflow: 'ellipsis' }}>{it.path}</span>
-                  {it.size_bytes > 0 && <span style={{ color: '#fbbf24' }}>{fmtBytes(it.size_bytes)}</span>}
-                </label>
-              ))}
+                <div style={{ textAlign: 'center', color: '#34d399', padding: 28 }}>
+                  {fa ? 'هیچ ردپای اضافه‌ای (فایل، شورتکات، رجیستری، MuiCache یا BAM) باقی نمانده است!' : 'Clean! No leftover files, shortcuts, or registry traces found.'}
+                </div>
+              ) : (
+                leftoverModal.items.map((it) => (
+                  <label key={it.path} className="row-item" style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '7px 10px' }}>
+                    <input type="checkbox" checked={!!leftoverModal.selected[it.path]}
+                      onChange={(e) => setLeftoverModal((p) => p ? { ...p, selected: { ...p.selected, [it.path]: e.target.checked } } : null)} />
+                    <span className={`badge ${it.kind === 'folder' ? 'info' : it.kind === 'file' ? 'safe' : 'caution'}`}>{it.kind}</span>
+                    <span style={{ flex: 1, fontFamily: 'Consolas, monospace', fontSize: 11, direction: 'ltr', textAlign: 'left', wordBreak: 'break-all' }}>{it.path}</span>
+                    {it.size_bytes > 0 && <span style={{ fontSize: 11, color: '#fcd34d' }}>{fmtBytes(it.size_bytes)}</span>}
+                  </label>
+                ))
+              )}
             </div>
             {leftoverModal.items.length > 0 && (
-              <div style={{ padding: '10px 16px', borderTop: '1px solid var(--border)', display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button
-                  className="btn danger"
-                  disabled={busy}
-                  onClick={async () => {
-                    const chosen = leftoverModal.items.filter((i) => leftoverModal.sel[i.path]);
-                    if (!chosen.length) return;
-                    setBusy(true);
-                    try { notify(await api.deleteLeftovers(chosen)); setLeftoverModal(null); }
-                    catch (e: any) { notify(String(e)); }
-                    finally { setBusy(false); }
-                  }}
-                >
-                  <Trash2 size={13} /> {fa ? 'پاک‌سازی ردپاهای انتخاب‌شده' : 'Delete Selected Leftovers'}
-                </button>
+              <div style={{ padding: '10px 16px', borderTop: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button className="btn sm" onClick={() => {
+                    const all: Record<string, boolean> = {};
+                    leftoverModal.items.forEach((i) => (all[i.path] = true));
+                    setLeftoverModal({ ...leftoverModal, selected: all });
+                  }}>{fa ? 'انتخاب همه' : 'Select All'}</button>
+                  <button className="btn sm" onClick={() => setLeftoverModal({ ...leftoverModal, selected: {} })}>{fa ? 'لغو انتخاب' : 'Clear'}</button>
+                </div>
+                <button className="btn danger" disabled={busy} onClick={async () => {
+                  const chosen = leftoverModal.items.filter((i) => leftoverModal.selected[i.path]);
+                  if (!chosen.length) return;
+                  setBusy(true);
+                  try { notify(await api.deleteLeftovers(chosen)); setLeftoverModal(null); }
+                  catch (e: any) { notify(String(e)); } finally { setBusy(false); }
+                }}><Trash2 size={14} /> {fa ? 'حذف ردپاهای انتخاب‌شده' : 'Delete Selected Leftovers'}</button>
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* Custom Theme Builder Modal (Synced JSON across Suite) */}
+      {/* Set Permanent Source URL Modal */}
+      {sourceModal && (
+        <div className="modal-bg" onClick={() => setSourceModal(null)}>
+          <div className="modal-box" style={{ width: 'min(520px, 95vw)', padding: 18, gap: 10 }} onClick={(e) => e.stopPropagation()}>
+            <strong>{fa ? `تنظیم لینک منبع دائمی برای ${sourceModal.title}` : `Set Permanent Source URL for ${sourceModal.title}`}</strong>
+            <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+              {fa ? 'لینک مستقیم فایل (.exe / .msi / .zip) را وارد کن؛ ذخیره می‌شود و هر وقت آپدیت آمد با یک کلیک از همین منبع دانلود می‌شود.' : 'Enter a direct download URL (.exe / .msi / .zip). It stays saved for future one-click downloads.'}
+            </div>
+            <input className="input" style={{ direction: 'ltr' }} placeholder="https://..." value={sourceModal.url} onChange={(e) => setSourceModal({ ...sourceModal, url: e.target.value })} />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button className="btn sm" onClick={() => setSourceModal(null)}>{fa ? 'انصراف' : 'Cancel'}</button>
+              <button className="btn primary sm" onClick={() => {
+                setSavedSources((prev) => ({ ...prev, [sourceModal.key]: sourceModal.url.trim() }));
+                setSourceModal(null);
+                notify(fa ? 'لینک منبع برای این برنامه ذخیره شد!' : 'Source URL saved permanently!');
+              }}>{fa ? 'ذخیره منبع' : 'Save Source'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Accent Color Modal */}
       {themeOpen && (
         <div className="modal-bg" onClick={() => setThemeOpen(false)}>
-          <div className="modal" style={{ width: 'min(480px, 94vw)', padding: 16, gap: 10 }} onClick={(e) => e.stopPropagation()}>
+          <div className="modal-box" style={{ width: 'min(360px, 95vw)', padding: 18, gap: 12 }} onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong>🎨 {fa ? 'تم‌ساز سفارشی (همگام با PulsarPlayer)' : 'Custom Theme Builder'}</strong>
+              <strong>🎨 {fa ? 'تغییر رنگ اصلی تم' : 'Accent Color'}</strong>
               <button className="btn sm" onClick={() => setThemeOpen(false)}><X size={13} /></button>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 5 }}>
-              {Object.entries(THEME_PRESETS).map(([k, p]) => (
-                <button key={k} className="btn sm" onClick={() => setTheme(p.t)}>{p.label}</button>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ef4444', '#06b6d4'].map((c) => (
+                <button key={c} className="btn sm" style={{ background: c, borderColor: c, width: 36, height: 32 }} onClick={() => setAccentColor(c)} />
               ))}
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, fontSize: 11.5 }}>
-              {(['bg', 'panel', 'accent', 'accent2', 'text'] as const).map((k) => (
-                <label key={k} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '5px 8px', background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 7 }}>
-                  <span>{k}</span>
-                  <input type="color" value={theme[k]} onChange={(e) => setTheme((p) => ({ ...p, [k]: e.target.value }))} />
-                </label>
-              ))}
-            </div>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <input className="input" style={{ flex: 1, direction: 'ltr' }} placeholder="Paste Theme JSON..." value={themeJsonIn} onChange={(e) => setThemeJsonIn(e.target.value)} />
-              <button className="btn sm primary" onClick={() => {
-                try { setTheme({ ...theme, ...JSON.parse(themeJsonIn) }); setThemeJsonIn(''); notify('Theme imported!'); }
-                catch { notify('Invalid JSON'); }
-              }}>{fa ? 'اعمال' : 'Import'}</button>
+              <input type="color" value={accentColor} onChange={(e) => setAccentColor(e.target.value)} />
             </div>
           </div>
         </div>

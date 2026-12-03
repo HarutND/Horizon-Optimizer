@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities for Main and Floating Desktop HUD windows",
+  "description": "Default capabilities for Horizon Optimizer v3.1 (Main + Floating HUD)",
   "windows": [
     "main",
     "hud"
@@ -12,9 +12,6 @@
     "core:window:allow-start-dragging",
     "core:window:allow-show",
     "core:window:allow-hide",
-    "core:window:allow-close",
-    "core:window:allow-set-always-on-top",
-    "core:window:allow-set-position",
-    "core:window:allow-set-focus"
+    "core:window:allow-set-always-on-top"
   ]
 }
