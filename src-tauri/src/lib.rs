@@ -547,7 +547,7 @@ async fn cmd_apply_tweak(label: String, actions: Vec<RegistryAction>) -> Result<
     tauri::async_runtime::spawn_blocking(move || {
         let mut backups = Vec::new();
         for a in &actions {
-            let ps_r = format!("$p={p};$n={n};if(Test-Path $p){{$it=Get-ItemProperty -Path $p -Name $n -EA SilentlyContinue;if($null -ne $it -and $null -ne $it.$n){{@{{existed=$true;value=[string]$it.$n}}|ConvertTo-Json -Compress}}else{{'{{\"existed\":false}}'}}}}else{{'{{"existed":false}}'}}", p = ps_quote(&a.path), n = ps_quote(&a.name));
+            let ps_r = format!("$p={p};$n={n};if(Test-Path $p){{$it=Get-ItemProperty -Path $p -Name $n -EA SilentlyContinue;if($null -ne $it -and $null -ne $it.$n){{@{{existed=$true;value=[string]$it.$n}}|ConvertTo-Json -Compress}}else{{'{{\"existed\":false}}'}}}}else{{'{{\"existed\":false}}'}}", p = ps_quote(&a.path), n = ps_quote(&a.name));
             let v: serde_json::Value = run_ps(&ps_r).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::json!({}));
             backups.push(RegistryBackupItem {
                 path: a.path.clone(), name: a.name.clone(),
