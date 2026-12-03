@@ -1,0 +1,21 @@
+[package]
+name = "horizon-optimizer"
+version = "2.0.0"
+description = "Horizon Optimizer v2 — Safe Windows 10/11 Debloater, WinUtil Tweaks, Deep Uninstaller, 4-Source Startup, Services & Cleaner"
+authors = ["Horizon Suite"]
+edition = "2021"
+
+[lib]
+name = "horizon_optimizer_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.31"
+chrono = { version = "0.4", features = ["serde"] }
+walkdir = "2"
