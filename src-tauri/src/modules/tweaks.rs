@@ -29,7 +29,7 @@ pub struct TweakCheckRequest {
 
 fn read_registry_state(path: &str, name: &str) -> RegistryBackupItem {
     let ps = format!(
-        "$p = {p}; $n = {n}; if (Test-Path $p) {{ $item = Get-ItemProperty -Path $p -Name $n -ErrorAction SilentlyContinue; if ($null -ne $item -and $null -ne $item.$n) {{ $val = $item.$n; $kind = if ($val -is [long]) {{ 'QWord' }} elseif ($val -is [int]) {{ 'DWord' }} else {{ 'String' }}; @{{ existed = $true; value_type = $kind; value = [string]$val }} | ConvertTo-Json -Compress }} else {{ '{{"existed":false,"value_type":"DWord","value":null}}' }} }} else {{ '{{"existed":false,"value_type":"DWord","value":null}}' }}",
+        "$p = {p}; $n = {n}; if (Test-Path $p) {{ $item = Get-ItemProperty -Path $p -Name $n -ErrorAction SilentlyContinue; if ($null -ne $item -and $null -ne $item.$n) {{ $val = $item.$n; $kind = if ($val -is [long]) {{ 'QWord' }} elseif ($val -is [int]) {{ 'DWord' }} else {{ 'String' }}; @{{ existed = $true; value_type = $kind; value = [string]$val }} | ConvertTo-Json -Compress }} else {{ '{{\"existed\":false,\"value_type\":\"DWord\",\"value\":null}}' }} }} else {{ '{{\"existed\":false,\"value_type\":\"DWord\",\"value\":null}}' }}",
         p = ps_quote(path), n = ps_quote(name)
     );
     if let Ok(out) = run_ps(&ps) {
