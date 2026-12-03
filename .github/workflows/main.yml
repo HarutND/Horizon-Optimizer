@@ -1,0 +1,88 @@
+name: Build Horizon Optimizer v2 (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 MSVC (NSIS Setup + Portable)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-locate Tauri project root
+        id: locate
+        shell: pwsh
+        run: |
+          $conf = Get-ChildItem -Path . -Recurse -Filter "tauri.conf.json" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $conf) {
+            Write-Host "=== Files currently inside repository ==="
+            Get-ChildItem -Path . -Recurse -Depth 3 | Select-Object -First 60 | Format-Table FullName
+            Write-Error "tauri.conf.json not found! Drag and upload src and src-tauri folders."
+            exit 1
+          }
+          $srcTauri = Split-Path $conf.FullName -Parent
+          $projRoot = Split-Path $srcTauri -Parent
+          $rel = [System.IO.Path]::GetRelativePath($PWD.Path, $projRoot).Replace('\', '/')
+          Write-Host "Detected Tauri project root: $rel"
+          "dir=$rel" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: npm install
+
+      - name: Generate spec-perfect Windows icons via Tauri CLI
+        shell: pwsh
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          if (Test-Path "src-tauri/icons/app-icon.png") {
+            npx tauri icon src-tauri/icons/app-icon.png
+          }
+
+      - name: Build Horizon Optimizer v2 (NSIS Setup + Release EXE)
+        shell: pwsh
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: npm run tauri build
+
+      - name: Collect NSIS Setup & Portable EXE
+        shell: pwsh
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE "dist-release"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter *.exe -ErrorAction SilentlyContinue | Copy-Item -Destination $out -Force
+          $exe = "src-tauri/target/release/horizon-optimizer.exe"
+          if (Test-Path $exe) { Copy-Item $exe "$out/HorizonOptimizer-v2-Portable.exe" -Force }
+          Get-ChildItem $out | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)" | Add-Content "$out/SHA256SUMS.txt"
+          }
+          Get-ChildItem $out | Format-Table Name, Length
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HorizonOptimizer-2.0.0-windows-x64
+          path: dist-release/*
+          if-no-files-found: error
+          retention-days: 30
